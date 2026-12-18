@@ -1,0 +1,15 @@
+# 构建产物
+/build/
+/dist/MidKey.exe
+/dist/MidKey.exe.old
+/dist/doubao-asr/
+
+# 端到端测试生成的原始截图
+docs/*.bmp
+
+# 本机/临时文件
+*.user
+*.suo
+.vs/
+Thumbs.db
+desktop.ini
