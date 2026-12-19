@@ -2,6 +2,7 @@
 #include "typing.h"
 #include "voice.h"
 #include "h5.h"
+#include "records.h"
 #include "resource.h"
 
 #ifndef NOMINMAX
@@ -17,6 +18,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <objidl.h>
@@ -28,10 +30,12 @@ using std::min;
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -79,6 +83,10 @@ constexpr UINT kMsgStartupWarn = WM_APP + 21;
 
 constexpr UINT_PTR kTimerNotice = 1;
 constexpr UINT_PTR kTimerTrackForeground = 3;
+// 连续监听时单个识别会话的最长时长：到点强制收尾并重启引擎会话续听。
+// 云端会话在 5–8 分钟后可能不再返回结果（既不给结束标记也不断开），只靠
+// SessionFinished/EngineExited 发现不了，所以按本地时长兜底重启识别进程。
+constexpr ULONGLONG kListenSessionMaxMs = 5ull * 60ull * 1000ull;
 constexpr UINT kTrayIconId = 1;
 constexpr unsigned kLeadDelayMs = 80;
 constexpr wchar_t kVoiceHudClass[] = L"MidKey.VoiceHud.v1";
@@ -111,10 +119,38 @@ enum : int {
     IDC_H5_ENABLE = 1020,
     IDC_H5_PORT = 1021,
     IDC_H5_TRANSLATE = 1022,
+    IDC_HUD_CHECK = 1023,
+    IDC_RECORDS_BTN = 1024,
+    IDC_OLLAMA_BTN = 1025,
 };
 
 constexpr wchar_t kTranscriptClass[] = L"MidKey.Transcript.v1";
 constexpr int IDC_TRANSCRIPT_EDIT = 3001;
+
+// 识别记录管理窗口。
+constexpr wchar_t kRecordsClass[] = L"MidKey.Records.v1";
+// Ollama 翻译设置对话框。
+constexpr wchar_t kOllamaDialogClass[] = L"MidKey.OllamaDialog.v1";
+enum : int {
+    IDC_OLLAMA_URL = 3201,
+    IDC_OLLAMA_MODEL = 3202,
+    IDC_OLLAMA_KEY = 3203,
+    IDC_OLLAMA_OK = 3204,
+    IDC_OLLAMA_CANCEL = 3205,
+    IDC_RECORDS_LIST = 3101,
+    IDC_RECORDS_EXPORT_TXT = 3102,
+    IDC_RECORDS_EXPORT_JSON = 3103,
+    IDC_RECORDS_WITH_TIME = 3104,
+    IDC_RECORDS_DELETE = 3105,
+    IDC_RECORDS_CLEAR = 3106,
+    IDC_RECORDS_REFRESH = 3107,
+    IDC_RECORDS_STATUS = 3108,
+};
+// 记录文本写入数据库的间隔：同一分钟内持续更新同一行，跨分钟后开新行。
+constexpr ULONGLONG kRecordSaveIntervalMs = 1000;
+
+// 翻译节流：原文（字幕页显示的那一段）稳定这么久之后才请求翻译，避免逐字改一次就重翻一次。
+constexpr ULONGLONG kTranslateSettleMs = 800;
 
 enum : UINT {
     IDC_TRAY_SHOW = 4101,
@@ -484,6 +520,25 @@ private:
     static void VoiceSnapshotCallback(void* user, const StreamSnapshot& snapshot);
     void OnVoiceHudPaint();
     void PositionVoiceHud();
+    void SendTranslation(const std::wstring& source);
+    void FlushPendingTranslation(bool force);
+    void ResetTranslationState();
+    // 识别记录（SQLite，每分钟一条）
+    void SaveRecordSnapshot(const std::wstring& fullText, bool force);
+    void UpdateTranscriptTitle();
+    void OnOllamaSettingsButton();
+    static LRESULT CALLBACK OllamaDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    void OnRecordsButton();
+    void OpenRecordsWindow();
+    void CloseRecordsWindow();
+    void RefreshRecordsList();
+    void ExportRecords(bool asJson);
+    void DeleteSelectedRecords();
+    void ClearAllRecords();
+    void SetRecordsStatus(const std::wstring& text);
+    std::vector<RecordRow> SelectedRecords() const;
+    void DrawRecordItem(gp::Graphics& g, const DRAWITEMSTRUCT& item, const RECT& r);
+    static LRESULT CALLBACK RecordsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     void UpdateVoiceHud();
     void DestroyVoiceHud();
     void ApplyVoicePanelVisibility();
@@ -592,6 +647,7 @@ private:
     bool voiceStopping_ = false;  // 已松开热键、正在等引擎收尾（此时仍算录音中）
     bool voiceListening_ = false; // 「开始监听」连续监听中（再点一次停止；Esc 也可停止）
     bool voiceListenStopPending_ = false;  // 连续监听里已停止喂送，等引擎给出最终结果
+    bool voiceAutoRestart_ = false;        // 本次停止是自动重启会话（云端结束/引擎退出/5 分钟上限），不是用户点的
     bool voiceListenStopOnKeyUp_ = false;  // 连续监听中按了语音热键：按住继续、松开停止；
                                            // 但若是按语音热键启动的连续监听，松键不应立刻停
     bool voiceStartedByHotkeyHold_ = false;  // 本次连续监听是否由按住热键启动（松键不立即停止）
@@ -616,6 +672,12 @@ private:
     HWND transcriptEdit_ = nullptr;
     std::wstring transcriptBase_;   // 程序上次写入文本框的文本（引擎累计显示文本）
     std::wstring transcriptOurs_;   // 最近一次合并后的文本
+    // 标题栏统计：字数 = 当前累积文本的字符数；速度 = 字数 / 累计说话时长（个/秒）。
+    ULONGLONG transcriptStartTick_ = 0;  // 本次开始监听/录音的时刻（0 = 未在计时）
+    ULONGLONG transcriptSpokenMs_ = 0;   // 之前各轮已说完的时长
+    ULONGLONG transcriptTitleTick_ = 0;  // 上次刷新标题的时刻（限频，避免频繁重绘标题栏）
+    size_t transcriptTitleChars_ = 0;    // 上次显示在标题里的字数
+    double transcriptTitleRate_ = 0.0;   // 上次显示在标题里的速度
     // 一次监听 = 一个引擎会话（真实引擎会一直累积输出到停止监听）；
     // 再次开始监听时把上次已识别的文本作为前缀接上（转录窗口里已有的内容不被清空）。
     std::wstring voiceSessionPrefix_;  // 本轮引擎会话开始前的累计文本
@@ -629,8 +691,11 @@ private:
     bool translateRunning_ = false;
     std::wstring translateRequestText_;
     std::wstring translateRequestStable_;
-    std::wstring translateLastStable_;
-    std::wstring translateLastSource_;
+    std::wstring translateLastStable_;   // 最近一次要求翻译的原文
+    std::wstring translateLastSource_;   // 最近一次真正发出去的原文
+    std::wstring translateLastNorm_;     // 上次原文去掉标点/空白后的样子（只有标点差异不算变化）
+    std::wstring translatePendingSource_; // 还没送去翻译的候选原文
+    ULONGLONG translatePendingTick_ = 0;  // 候选原文最近一次变化的时刻
     std::wstring translateResult_;
     std::wstring translateError_;
     std::wstring pendingTranslateResult_;
@@ -649,6 +714,23 @@ private:
     HWND h5Check_ = nullptr;
     HWND h5PortEdit_ = nullptr;
     HWND h5TranslateCheck_ = nullptr;
+    HWND hudCheck_ = nullptr;
+    HWND recordsBtn_ = nullptr;
+    HWND ollamaBtn_ = nullptr;
+    RECT rcOllamaBtn_{};
+    RECT rcHudCheck_{};
+    RECT rcRecordsBtn_{};
+    // 识别记录：<数据目录>\records.db，每分钟一条（北京时间）。
+    RecordStore recordStore_;
+    MinuteSplitter recordSplitter_;          // 把累计全文切成每分钟新增的内容
+    std::wstring recordDbPath_;
+    ULONGLONG recordLastSaveTick_ = 0;
+    std::wstring recordLastSaved_;
+    HWND recordsWnd_ = nullptr;
+    HWND recordsList_ = nullptr;
+    HWND recordsWithTimeCheck_ = nullptr;
+    HWND recordsStatus_ = nullptr;
+    std::vector<RecordRow> recordsRows_;   // 当前列表里的记录（与列表框行号一一对应）
     bool loadingH5Ui_ = false;
     bool h5TranslateActive_ = false;  // 当前 H5 是否在翻译（翻译复选框 && H5 开启）
     unsigned long long translateRequestSerial_ = 0;  // 每次发起翻译自增，防过期结果覆盖
@@ -827,7 +909,7 @@ void App::ApplyFontsToChildren() {
         SendMessageW(contentEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(fontContent_), TRUE);
     }
     if (micCombo_) SendMessageW(micCombo_, WM_SETFONT, reinterpret_cast<WPARAM>(fontName_), TRUE);
-    for (HWND check : {h5Check_, h5TranslateCheck_}) {
+    for (HWND check : {h5Check_, h5TranslateCheck_, hudCheck_}) {
         if (check) SendMessageW(check, WM_SETFONT, reinterpret_cast<WPARAM>(fontName_), TRUE);
     }
     if (h5PortEdit_) SendMessageW(h5PortEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(fontName_), TRUE);
@@ -875,6 +957,32 @@ bool App::Create() {
         return false;
     }
 
+    WNDCLASSEXW rwc{};
+    rwc.cbSize = sizeof(rwc);
+    rwc.style = CS_HREDRAW | CS_VREDRAW;
+    rwc.lpfnWndProc = &App::RecordsProc;
+    rwc.hInstance = instance_;
+    rwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    rwc.hbrBackground = CreateSolidBrush(RGB(246, 244, 239));
+    rwc.lpszClassName = kRecordsClass;
+    if (!RegisterClassExW(&rwc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        DeleteObject(rwc.hbrBackground);
+        return false;
+    }
+
+    WNDCLASSEXW owc{};
+    owc.cbSize = sizeof(owc);
+    owc.style = CS_HREDRAW | CS_VREDRAW;
+    owc.lpfnWndProc = &App::OllamaDialogProc;
+    owc.hInstance = instance_;
+    owc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    owc.hbrBackground = CreateSolidBrush(RGB(246, 244, 239));
+    owc.lpszClassName = kOllamaDialogClass;
+    if (!RegisterClassExW(&owc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        DeleteObject(owc.hbrBackground);
+        return false;
+    }
+
     dpi_ = GetDpiForSystem();
     if (dpi_ == 0) dpi_ = 96;
     const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
@@ -918,6 +1026,16 @@ bool App::Create() {
     CreateGdiFonts();
     micDevices_ = ListMicDevices();
     if (!CreateControls()) return false;
+
+    // 识别记录库：<数据目录>\records.db。打不开不影响识别，只是不记录。
+    std::error_code ec;
+    std::filesystem::create_directories(dataDir_, ec);
+    recordDbPath_ = (std::filesystem::path(dataDir_) / L"records.db").wstring();
+    std::wstring recordError;
+    if (!recordStore_.Open(recordDbPath_, &recordError)) {
+        startupWarning_ = L"识别记录数据库无法打开，本次运行不会保存识别记录。\n\n" + recordError;
+        recordDbPath_.clear();
+    }
 
     ACCEL accel{};
     accel.fVirt = FVIRTKEY | FCONTROL;
@@ -1002,11 +1120,21 @@ bool App::CreateControls() {
                                         WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 10, 10, hwnd_,
                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_H5_TRANSLATE)),
                                         instance_, nullptr);
+    // 录音/监听期间是否显示屏幕右上角的实时字幕小窗。
+    hudCheck_ = CreateWindowExW(0, L"BUTTON", L"显示右上角监听窗口",
+                                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 10, 10, hwnd_,
+                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HUD_CHECK)),
+                                instance_, nullptr);
+    // 识别记录管理（SQLite，每分钟一条；可导出 TXT / JSON）。
+    recordsBtn_ = makeButton(IDC_RECORDS_BTN, L"识别记录");
+    // Ollama 翻译设置（地址 / 模型 / Key）。
+    ollamaBtn_ = makeButton(IDC_OLLAMA_BTN, L"设置");
 
     if (!toggleBtn_ || !macroList_ || !addBtn_ || !addVoiceBtn_ || !deleteBtn_ || !nameEdit_ ||
         !triggerBtn_ || !resetTriggerBtn_ || !contentEdit_ || !rhythmBtn_[0] || !rhythmBtn_[1] ||
         !rhythmBtn_[2] || !saveBtn_ || !hideBtn_ || !voiceHotkeyBtn_ || !micCombo_ ||
-        !startListenBtn_ || !transcriptBtn_ || !h5Check_ || !h5PortEdit_ || !h5TranslateCheck_) {
+        !startListenBtn_ || !transcriptBtn_ || !h5Check_ || !h5PortEdit_ || !h5TranslateCheck_ ||
+        !hudCheck_ || !recordsBtn_ || !ollamaBtn_) {
         return false;
     }
     SendMessageW(h5PortEdit_, EM_SETLIMITTEXT, 5, 0);
@@ -1101,9 +1229,13 @@ void App::LayoutChildren() {
     rcH5Port_ = RectXYWH(rcH5Check_.right + S(8), h5RowY, S(66), S(24));
     const int availW = rr - static_cast<int>(rcH5Port_.right) - S(8);
     const int translateW = min(S(200), max(S(120), availW));
+    // 「翻译（Ollama 双语）」右侧留出「设置」按钮的位置。
     rcH5Translate_ = RectXYWH(rcH5Port_.right + S(8), h5RowY, translateW, S(24));
+    rcOllamaBtn_ = RectXYWH(rcH5Translate_.right + S(6), h5RowY - S(2), S(56), S(28));
     rcH5Hint_ = RectXYWH(rx, h5RowY + S(28), rr - rx, S(18));
-    rcVoiceHint_ = RectXYWH(rx, h5RowY + S(48), rr - rx, S(18));
+    rcHudCheck_ = RectXYWH(rx, h5RowY + S(48), min(rr - rx, S(200)), S(24));
+    rcRecordsBtn_ = RectXYWH(rcHudCheck_.right + S(10), h5RowY + S(45), S(96), S(30));
+    rcVoiceHint_ = RectXYWH(rx, h5RowY + S(74), rr - rx, S(18));
 
     // Trigger binding row sits between the editor and the rhythm selector.
     rcTrigger_ = RectXYWH(rx + S(64) + S(14), triggerY, S(210), optionsH);
@@ -1140,6 +1272,9 @@ void App::LayoutChildren() {
     move(h5Check_, rcH5Check_);
     move(h5PortEdit_, rcH5Port_);
     move(h5TranslateCheck_, rcH5Translate_);
+    move(ollamaBtn_, rcOllamaBtn_);
+    move(hudCheck_, rcHudCheck_);
+    move(recordsBtn_, rcRecordsBtn_);
 
     if (nameEdit_) {
         MoveWindow(nameEdit_, rcNameBox_.left + S(12), rcNameBox_.top + S(6),
@@ -1273,6 +1408,9 @@ void App::ApplyVoicePanelVisibility() {
     if (h5Check_) ShowWindow(h5Check_, isVoice ? SW_SHOW : SW_HIDE);
     if (h5PortEdit_) ShowWindow(h5PortEdit_, isVoice ? SW_SHOW : SW_HIDE);
     if (h5TranslateCheck_) ShowWindow(h5TranslateCheck_, isVoice ? SW_SHOW : SW_HIDE);
+    if (hudCheck_) ShowWindow(hudCheck_, isVoice ? SW_SHOW : SW_HIDE);
+    if (recordsBtn_) ShowWindow(recordsBtn_, isVoice ? SW_SHOW : SW_HIDE);
+    if (ollamaBtn_) ShowWindow(ollamaBtn_, isVoice ? SW_SHOW : SW_HIDE);
 }
 
 void App::LoadVoicePanelFromMacro() {
@@ -1332,6 +1470,8 @@ void App::LoadH5ControlsFromSettings() {
                                settings_.voice.h5Enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     if (h5TranslateCheck_) SendMessageW(h5TranslateCheck_, BM_SETCHECK,
                                         settings_.voice.h5Translate ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (hudCheck_) SendMessageW(hudCheck_, BM_SETCHECK,
+                                settings_.voice.showHud ? BST_CHECKED : BST_UNCHECKED, 0);
     if (h5PortEdit_) {
         const std::wstring port = std::to_wstring(settings_.voice.h5Port);
         SetWindowTextW(h5PortEdit_, port.c_str());
@@ -1345,6 +1485,7 @@ void App::UpdateH5Controls() {
     if (h5TranslateCheck_) EnableWindow(h5TranslateCheck_, h5 ? TRUE : FALSE);
     if (h5PortEdit_) EnableWindow(h5PortEdit_, h5 ? TRUE : FALSE);
     if (h5TranslateCheck_) InvalidateRect(h5TranslateCheck_, nullptr, TRUE);
+    if (ollamaBtn_) InvalidateRect(ollamaBtn_, nullptr, TRUE);
     if (h5Check_) InvalidateRect(h5Check_, nullptr, TRUE);
 }
 
@@ -1817,6 +1958,8 @@ void App::OnDestroy() {
     translateCancel_.store(true, std::memory_order_release);
     if (translateThread_.joinable()) translateThread_.join();
     h5Server_.Stop();
+    CloseRecordsWindow();
+    recordStore_.Close();
     DestroyTranscriptWindow();
     DestroyVoiceHud();
     if (accelerator_) {
@@ -2297,6 +2440,30 @@ void App::OnCommand(int id, int code, HWND /*control*/) {
                         ApplyH5Server(true);
                     }
                 }
+            }
+            break;
+        case IDC_RECORDS_BTN:
+            if (code == BN_CLICKED) OnRecordsButton();
+            break;
+        case IDC_OLLAMA_BTN:
+            if (code == BN_CLICKED) OnOllamaSettingsButton();
+            break;
+        case IDC_HUD_CHECK:
+            if (code == BN_CLICKED && !loadingH5Ui_) {
+                settings_.voice.showHud = SendMessageW(hudCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                MarkDirty();
+                // 正在录音/监听时立即生效：关掉就隐藏右上角小窗，打开就重新显示。
+                if (settings_.voice.showHud) {
+                    if (voiceRecording_ || voiceStopping_) {
+                        PositionVoiceHud();
+                        ShowWindow(voiceHud_, SW_SHOWNOACTIVATE);
+                        UpdateVoiceHud();
+                    }
+                } else if (voiceHud_ != nullptr && IsWindow(voiceHud_)) {
+                    ShowWindow(voiceHud_, SW_HIDE);
+                }
+                if (hudCheck_) InvalidateRect(hudCheck_, nullptr, TRUE);
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             break;
         case IDC_H5_TRANSLATE:
@@ -2909,6 +3076,7 @@ void App::OnVoiceInterim() {
     hudText_ = combined;  // HUD 显示跨轮完整累计文本
     UpdateVoiceHud();
     UpdateTranscriptWindow(combined);
+    SaveRecordSnapshot(combined, false);
     if (settings_.voice.h5Enabled) {
         h5State_.original = combined;
         h5State_.listening = voiceRecording_ && !voiceStopping_;
@@ -2997,6 +3165,7 @@ void App::StartVoiceRecording() {
     }
     voiceResultText_.clear();
     voiceResultError_.clear();
+    voiceAutoRestart_ = false;
     {
         std::lock_guard<std::mutex> lock(voiceMutex_);
         voiceInterimText_.clear();
@@ -3023,6 +3192,7 @@ void App::StartVoiceRecording() {
         voiceRecording_ = true;
         voiceStopping_ = false;
         voiceStartTick_ = GetTickCount64();
+        if (transcriptStartTick_ == 0) transcriptStartTick_ = voiceStartTick_;
         if (voiceStream_) voiceStream_.reset();
         voiceStream_ = std::make_unique<DoubaoStream>();
         if (!voiceStream_->Start(engine, nullptr, nullptr, &error)) {
@@ -3054,8 +3224,7 @@ void App::StartVoiceRecording() {
         h5State_.listening = true;
         PushH5State();
         if (settings_.voice.h5Translate) {
-            translateLastStable_.clear();
-            translateLastSource_.clear();
+            ResetTranslationState();
         }
         if (voiceListening_) {
             SetNotice(NoticeKind::Info, L"正在监听… 再点「停止监听」或按 Esc 结束", 0);
@@ -3064,8 +3233,11 @@ void App::StartVoiceRecording() {
         }
         PositionVoiceHud();
         UpdateVoiceHud();  // 显示 hudText_（= 本轮开始时的累积前缀）
-        if (voiceHudShown_) {
+        // 「显示右上角监听窗口」关掉时不显示小窗。
+        if (settings_.voice.showHud) {
             ShowWindow(voiceHud_, SW_SHOWNOACTIVATE);
+        } else if (voiceHud_ != nullptr) {
+            ShowWindow(voiceHud_, SW_HIDE);
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
         InvalidateRect(startListenBtn_, nullptr, TRUE);
@@ -3078,6 +3250,11 @@ void App::StopVoiceRecording(bool recognize) {
     voiceStopping_ = true;  // 正在等引擎最终结果；HUD 显示“正在识别…”
     if (hwnd_) KillTimer(hwnd_, kTimerTrackForeground);
     const bool wasListen = voiceListening_;
+    // 累计说话时长（标题栏的速度 = 字数 / 累计说话时长）。
+    if (transcriptStartTick_ != 0) {
+        transcriptSpokenMs_ += GetTickCount64() - transcriptStartTick_;
+        transcriptStartTick_ = 0;
+    }
     const std::vector<unsigned char> pcm = voiceRecorder_.Stop();
     const ULONGLONG elapsedMs = GetTickCount64() - voiceStartTick_;
     auto endActiveListen = [&]() {
@@ -3085,6 +3262,7 @@ void App::StopVoiceRecording(bool recognize) {
         voiceStopping_ = false;
         voiceListening_ = false;
         voiceListenStopPending_ = false;
+        voiceAutoRestart_ = false;
         voiceListenStopOnKeyUp_ = false;
         h5State_.listening = false;
         ++h5State_.seq;
@@ -3118,11 +3296,15 @@ void App::StopVoiceRecording(bool recognize) {
     if (voiceThread_.joinable()) voiceThread_.join();
 
     const unsigned audioMs = static_cast<unsigned>(pcm.size() / 32);  // 32 字节/ms
-    const unsigned timeoutMs = audioMs + 25000u;
+    // 自动重启会话时不等整段录音时长：引擎可能已经不再回应，最多等 8 秒就收尾开新会话，
+    // 避免监听空窗太久。用户自己停止时仍按整段时长等最终矫正结果。
+    const bool autoRestart = voiceAutoRestart_;
+    const unsigned timeoutMs = autoRestart ? min(audioMs + 25000u, 8000u) : audioMs + 25000u;
 
     voiceBusy_.store(true, std::memory_order_release);
     voiceCancel_.store(false, std::memory_order_release);
-    voiceListenStopPending_ = wasListen;
+    // 只有用户停止才置 stopPending；自动重启必须让 OnVoiceRecognized 继续下一轮。
+    voiceListenStopPending_ = wasListen && !autoRestart;
     voiceListenStopOnKeyUp_ = false;
     SetNotice(NoticeKind::Info, L"正在识别语音…", 0);
     UpdateVoiceHud();
@@ -3143,6 +3325,7 @@ void App::StopVoiceRecording(bool recognize) {
 }
 
 void App::CancelVoiceRecording() {
+    voiceAutoRestart_ = false;
     if (voiceRecording_) {
         voiceRecording_ = false;
         voiceRecorder_.Cancel();
@@ -3191,13 +3374,17 @@ void App::OnVoiceRecognized() {
     voiceResultError_.clear();
     const bool stoppedFromListen = voiceListenStopPending_;
     voiceListenStopPending_ = false;
+    const bool autoRestart = voiceAutoRestart_;
+    voiceAutoRestart_ = false;
     voiceStopping_ = false;
     voiceBusy_.store(false, std::memory_order_release);
     const bool canceled = voiceCancel_.load(std::memory_order_acquire);
     voiceCancel_.store(false, std::memory_order_release);
     const bool wasListening = voiceListening_;
-    // 连续监听中：本轮是引擎因停顿分段自动结束的（用户没有点“停止监听”），要继续下一轮。
-    const bool restart = wasListening && !stoppedFromListen && !canceled && error.empty();
+    // 连续监听中：本轮是引擎因停顿分段自动结束、或到点自动重启（用户没有点“停止监听”），
+    // 要继续下一轮。自动重启时即使收尾超时/出错也续听——本轮文本已并入累计，新会话照常开始。
+    const bool restart =
+        wasListening && (autoRestart || !stoppedFromListen) && !canceled && (error.empty() || autoRestart);
     if (startListenBtn_) {
         // 续听时保持“停止监听”；真正停止时在下面复位。
         SetWindowTextW(startListenBtn_, restart ? L"停止监听" : L"开始监听");
@@ -3220,7 +3407,7 @@ void App::OnVoiceRecognized() {
         SetNotice(NoticeKind::Info, L"已取消语音识别。", 2400);
         return;
     }
-    if (!error.empty()) {
+    if (!error.empty() && !restart) {
         voiceListening_ = false;
         if (startListenBtn_) {
             SetWindowTextW(startListenBtn_, L"开始监听");
@@ -3271,6 +3458,7 @@ void App::OnVoiceRecognized() {
             // 未打开 -> 直接把累积基准设为它（覆盖本轮过程中记住的未定稿尾部）。
             UpdateTranscriptWindow(combined);
             transcriptBase_ = combined;
+            SaveRecordSnapshot(combined, true);
             if (settings_.voice.h5Enabled) {
                 h5State_.original = combined;
                 h5State_.translation.clear();
@@ -3279,6 +3467,8 @@ void App::OnVoiceRecognized() {
                 if (settings_.voice.h5Translate) RequestTranslation(combined, true);
             }
         }
+        // 本轮结束（有最终结果）时把还在等的候选原文立即送去翻译，不等稳定时间。
+        FlushPendingTranslation(true);
         if (restart) {
             voiceListening_ = true;
             // 立刻开始下一轮（HUD 保持显示“正在听…”）；voiceTarget_ 沿用跟踪到的外部窗口。
@@ -3415,6 +3605,8 @@ void App::OpenTranscriptWindow() {
     }
     ShowWindow(transcriptWnd_, SW_SHOWNOACTIVATE);
     UpdateWindow(transcriptWnd_);
+    transcriptTitleTick_ = 0;  // 强制刷新一次标题
+    UpdateTranscriptTitle();
     InvalidateRect(transcriptBtn_, nullptr, TRUE);
     SetNotice(NoticeKind::Info, L"实时转录窗口已打开：识别文本实时追加，前面的内容可手动修改。", 3200);
 }
@@ -3425,6 +3617,8 @@ void App::CloseTranscriptWindow() {
     }
     transcriptWnd_ = nullptr;
     transcriptEdit_ = nullptr;
+    transcriptTitleTick_ = 0;
+    transcriptTitleChars_ = 0;
     // 保留 transcriptBase_：再次打开时恢复这段识别文本，作为后续追加的基础。
     if (transcriptBtn_) InvalidateRect(transcriptBtn_, nullptr, TRUE);
 }
@@ -3499,6 +3693,7 @@ void App::UpdateTranscriptWindow(const std::wstring& fullText) {
     transcriptBase_ = fullText;
     if (merged == ours) {
         transcriptOurs_ = merged;
+        UpdateTranscriptTitle();
         return;
     }
     transcriptOurs_ = merged;
@@ -3531,6 +3726,35 @@ void App::UpdateTranscriptWindow(const std::wstring& fullText) {
     SendMessageW(transcriptEdit_, WM_SETREDRAW, TRUE, 0);
     if (atEnd) SendMessageW(transcriptEdit_, EM_SCROLLCARET, 0, 0);
     InvalidateRect(transcriptEdit_, nullptr, FALSE);
+    UpdateTranscriptTitle();
+}
+
+// 实时转录窗口标题：「实时转录  字数：N 个  速度：X.X 个/秒」。
+// 字数按字符计（代理对算一个）；速度 = 字数 / 本次累积说话时长。
+// 录音进行中每 400ms 刷新一次（速度随时间变化），文本变化时立即刷新。
+void App::UpdateTranscriptTitle() {
+    if (transcriptWnd_ == nullptr || !IsWindow(transcriptWnd_)) return;
+    const std::wstring text = transcriptWnd_ != nullptr && transcriptEdit_ != nullptr &&
+                                      IsWindow(transcriptEdit_)
+                                  ? GetControlText(transcriptEdit_)
+                                  : transcriptBase_;
+    const size_t chars = CountChars(text);
+    ULONGLONG spokenMs = transcriptSpokenMs_;
+    if (transcriptStartTick_ != 0) spokenMs += GetTickCount64() - transcriptStartTick_;
+    const double rate = spokenMs > 0 ? static_cast<double>(chars) * 1000.0 /
+                                           static_cast<double>(spokenMs)
+                                     : 0.0;
+    const ULONGLONG now = GetTickCount64();
+    const bool recording = transcriptStartTick_ != 0;
+    const bool textChanged = chars != transcriptTitleChars_;
+    if (!textChanged && recording && now - transcriptTitleTick_ < 400) return;
+    if (!textChanged && !recording && transcriptTitleTick_ != 0) return;
+    transcriptTitleTick_ = now;
+    transcriptTitleChars_ = chars;
+    transcriptTitleRate_ = rate;
+    wchar_t buf[160];
+    std::swprintf(buf, 160, L"实时转录  字数：%zu 个  速度：%.1f 个/秒", chars, rate);
+    SetWindowTextW(transcriptWnd_, buf);
 }
 
 // 启动/停止本地 H5 字幕服务与翻译开关，反映 settings_.voice.h5Enabled/h5Port/h5Translate。
@@ -3564,14 +3788,12 @@ void App::ApplyH5Server(bool showErrors) {
         translateRunning_ = false;
         h5State_.translation.clear();
         h5State_.translating = false;
-        translateLastStable_.clear();
-        translateLastSource_.clear();
+        ResetTranslationState();
         ++h5State_.seq;
         PushH5State();
     } else if (!translateEnabled_) {
         translateEnabled_ = true;
-        translateLastStable_.clear();
-        translateLastSource_.clear();
+        ResetTranslationState();
         h5State_.translating = false;
         if (!h5State_.original.empty()) RequestTranslation(h5State_.original, true);
     }
@@ -3582,32 +3804,91 @@ void App::PushH5State() {
     if (h5Server_.Running()) h5Server_.Update(h5State_);
 }
 
+// 原文去掉标点与空白后的样子：只有标点/空白不同不算文本变化，不重新翻译。
+std::wstring NormalizeForTranslate(std::wstring_view text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (const wchar_t ch : text) {
+        const bool punctuation =
+            (ch <= 0x2F) || (ch >= 0x3A && ch <= 0x40) || (ch >= 0x5B && ch <= 0x60) ||
+            (ch >= 0x7B && ch <= 0x7E) || (ch >= 0x2000 && ch <= 0x206F) ||
+            (ch >= 0x3000 && ch <= 0x303F) || (ch >= 0xFE30 && ch <= 0xFE4F) ||
+            (ch >= 0xFF00 && ch <= 0xFF0F) || (ch >= 0xFF1A && ch <= 0xFF20) ||
+            (ch >= 0xFF3B && ch <= 0xFF40) || (ch >= 0xFF5B && ch <= 0xFF65);
+        if (!punctuation) out.push_back(ch);
+    }
+    return out;
+}
+
+void App::ResetTranslationState() {
+    translateLastStable_.clear();
+    translateLastSource_.clear();
+    translateLastNorm_.clear();
+    translatePendingSource_.clear();
+    translatePendingTick_ = 0;
+}
+
 // 请求翻译当前文本（节流 + 代次防过期结果覆盖旧译文）。
-// force=true 时即使文本没变也重新翻译（停止监听后最终结果矫正）。
+// force=true：立即翻译（停止监听后的最终结果、打开翻译开关）。
+// force=false：只记下候选，等这段原文稳定 kTranslateSettleMs 后再发（由 FlushPendingTranslation
+// 在 50ms 定时器里检查），避免引擎逐字改一次就重翻一次、译文在页面上跳来跳去。
 void App::RequestTranslation(const std::wstring& stableText, bool force) {
     if (!settings_.voice.h5Enabled || !settings_.voice.h5Translate) return;
-    const std::wstring source = Trim(stableText);
+    // 只翻译字幕页上显示的那一段（最多 20 字），而不是整段累计全文：
+    // 全文可能有几百字，翻译又慢又容易超时，还会让网页上的译文滞后于原文。
+    const std::wstring source = SubtitleTail(stableText);
     if (source.size() < 2) return;
-    if (!force && source == translateLastSource_) return;
-    if (!force && source == translateLastStable_) return;
+    if (force) {
+        translatePendingSource_.clear();
+        SendTranslation(source);
+        return;
+    }
+    if (source == translateLastSource_ || source == translateLastStable_) {
+        translatePendingSource_.clear();  // 回到了已经翻译过的文本
+        return;
+    }
+    if (!translateLastSource_.empty() && NormalizeForTranslate(source) == translateLastNorm_) {
+        return;  // 只是标点/空白不同，译文不用重翻
+    }
+    if (source == translatePendingSource_) return;  // 候选没变，继续等它稳定
+    translatePendingSource_ = source;
+    translatePendingTick_ = GetTickCount64();
+}
+
+// 候选原文已稳定够久（或被强制）就发出去。
+void App::FlushPendingTranslation(bool force) {
+    if (translatePendingSource_.empty()) return;
+    if (!settings_.voice.h5Enabled || !settings_.voice.h5Translate) {
+        translatePendingSource_.clear();
+        return;
+    }
+    if (!force && GetTickCount64() - translatePendingTick_ < kTranslateSettleMs) return;
+    const std::wstring source = translatePendingSource_;
+    translatePendingSource_.clear();
+    SendTranslation(source);
+}
+
+// 立即把 source 送去翻译。同一时间只保留一个翻译线程：上一个请求还没回来时只记下最新文本，
+// 等它完成后由 OnTranslateDone 立即续跑，绝不并发堆积。
+void App::SendTranslation(const std::wstring& source) {
     translateLastStable_ = source;
-    translateLastSource_ = source;
-    translateRequestText_ = source;
     translateEnabled_ = true;
     h5State_.translating = true;
-    // 同一时间只保留一个翻译线程；若上一个 Ollama 请求还没回来（最多 60s 超时），
-    // 只记录最新请求，等它完成后由 OnTranslateDone 立即续跑最新文本，绝不并发堆积。
     if (translateRunning_) return;
+    translateLastSource_ = source;
+    translateLastNorm_ = NormalizeForTranslate(source);
+    translateRequestText_ = source;
     translateRunning_ = true;
     const int generation = ++translateGeneration_;
     const std::wstring baseUrl = settings_.voice.ollamaBaseUrl;
     const std::wstring model = settings_.voice.ollamaModel;
+    const std::wstring apiKey = settings_.voice.ollamaApiKey;
     ++h5State_.seq;
     PushH5State();
     translateCancel_.store(false, std::memory_order_release);
-    translateThread_ = std::thread([this, baseUrl, model, source, generation]() {
+    translateThread_ = std::thread([this, baseUrl, model, apiKey, source, generation]() {
         std::wstring translated, err;
-        const bool ok = OllamaTranslate(baseUrl, model, source, &translated, &err);
+        const bool ok = OllamaTranslate(baseUrl, model, source, &translated, &err, apiKey);
         {
             std::lock_guard<std::mutex> lock(voiceMutex_);
             pendingTranslateResult_ = translated;
@@ -3647,12 +3928,630 @@ void App::OnTranslateDone() {
     }
     // 期间又出现了更新的文本：立刻续跑（不并发）。
     if (active && translateLastStable_ != translateLastSource_) {
-        const std::wstring next = translateLastStable_;
-        translateLastSource_ = next;
-        RequestTranslation(next, true);
+        SendTranslation(translateLastStable_);
     }
     ++h5State_.seq;
     PushH5State();
+}
+
+// ---------------------------------------------------------------------------
+// 识别记录（SQLite，每分钟一条；北京时间显示；可导出 TXT / JSON）
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// 当前 Unix 秒（UTC）。
+long long NowUnixSeconds() {
+    return static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count());
+}
+
+// 写 UTF-8 文本文件；失败返回 false 并写 error。
+bool WriteUtf8File(const std::wstring& path, std::string_view content, std::wstring* error) {
+    std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (error) *error = L"无法写入文件：" + path;
+        return false;
+    }
+    // 带 BOM：记事本等程序打开中文不会乱码。
+    out.write("\xEF\xBB\xBF", 3);
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    if (!out) {
+        if (error) *error = L"写入文件失败：" + path;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+// 把识别文本记入当前这一分钟。实时快照每 kRecordSaveIntervalMs 最多写一次（同一分钟持续
+// 更新同一行）；force=true 时立即写（本轮结束拿到最终结果）。
+void App::SaveRecordSnapshot(const std::wstring& fullText, bool force) {
+    if (!recordStore_.IsOpen()) return;
+    // 引擎给的是累计全文；只把这一分钟内新增的部分写入这一分钟的那一行，
+    // 否则相邻两条会大段重复。
+    const long long unixSeconds = NowUnixSeconds();
+    const std::wstring text = Trim(recordSplitter_.Update(unixSeconds, Trim(fullText)));
+    if (text.empty()) return;
+    const ULONGLONG now = GetTickCount64();
+    if (!force) {
+        if (text == recordLastSaved_) return;
+        if (now - recordLastSaveTick_ < kRecordSaveIntervalMs) return;
+    }
+    std::wstring error;
+    if (!recordStore_.SaveMinute(unixSeconds, text, &error)) {
+        // 写库失败不打断识别，只在记录窗口里提示。
+        if (recordsWnd_ != nullptr && IsWindow(recordsWnd_)) SetRecordsStatus(L"记录写入失败：" + error);
+        return;
+    }
+    recordLastSaveTick_ = now;
+    recordLastSaved_ = text;
+    if (recordsWnd_ != nullptr && IsWindow(recordsWnd_) && IsWindowVisible(recordsWnd_)) {
+        RefreshRecordsList();
+    }
+}
+
+void App::OnRecordsButton() {
+    if (recordsWnd_ != nullptr && IsWindow(recordsWnd_)) {
+        CloseRecordsWindow();
+    } else {
+        OpenRecordsWindow();
+    }
+}
+
+void App::OpenRecordsWindow() {
+    if (recordsWnd_ != nullptr && IsWindow(recordsWnd_)) {
+        if (IsIconic(recordsWnd_)) ShowWindow(recordsWnd_, SW_RESTORE);
+        ShowWindow(recordsWnd_, SW_SHOW);
+        SetForegroundWindow(recordsWnd_);
+        RefreshRecordsList();
+        return;
+    }
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int w = min(S(760), static_cast<int>(work.right - work.left) - S(40));
+    const int h = min(S(520), static_cast<int>(work.bottom - work.top) - S(40));
+    const int x = static_cast<int>(work.left) + ((work.right - work.left) - w) / 2;
+    const int y = static_cast<int>(work.top) + ((work.bottom - work.top) - h) / 2;
+    recordsWnd_ = CreateWindowExW(
+        WS_EX_APPWINDOW, kRecordsClass, L"识别记录  共 0 条",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, w, h, nullptr, nullptr, instance_, this);
+    if (recordsWnd_ == nullptr) {
+        SetNotice(NoticeKind::Error, L"无法打开识别记录窗口。", 2600);
+        return;
+    }
+    HFONT font = fontName_ ? fontName_ : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    auto makeChild = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+        HWND child = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10,
+                                     recordsWnd_,
+                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_,
+                                     nullptr);
+        if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return child;
+    };
+    // 列表：自绘，多选。每条记录显示北京时间 + 文本（保留换行，最多两行，超出以 .... 结尾）。
+    recordsList_ = makeChild(L"LISTBOX", L"",
+                             WS_TABSTOP | WS_VSCROLL | LBS_MULTIPLESEL | LBS_OWNERDRAWFIXED |
+                                 LBS_HASSTRINGS,
+                             IDC_RECORDS_LIST);
+    if (recordsList_) {
+        const int lineH = S(20);
+        SendMessageW(recordsList_, LB_SETITEMHEIGHT, 0, lineH * 2 + S(12));
+    }
+    recordsWithTimeCheck_ = makeChild(L"BUTTON", L"导出时包含时间", WS_TABSTOP | BS_AUTOCHECKBOX,
+                                      IDC_RECORDS_WITH_TIME);
+    if (recordsWithTimeCheck_) SendMessageW(recordsWithTimeCheck_, BM_SETCHECK, BST_CHECKED, 0);
+    makeChild(L"BUTTON", L"导出 TXT", WS_TABSTOP | BS_PUSHBUTTON, IDC_RECORDS_EXPORT_TXT);
+    makeChild(L"BUTTON", L"导出 JSON", WS_TABSTOP | BS_PUSHBUTTON, IDC_RECORDS_EXPORT_JSON);
+    makeChild(L"BUTTON", L"删除所选", WS_TABSTOP | BS_PUSHBUTTON, IDC_RECORDS_DELETE);
+    makeChild(L"BUTTON", L"清空全部", WS_TABSTOP | BS_PUSHBUTTON, IDC_RECORDS_CLEAR);
+    makeChild(L"BUTTON", L"刷新", WS_TABSTOP | BS_PUSHBUTTON, IDC_RECORDS_REFRESH);
+    recordsStatus_ = makeChild(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, IDC_RECORDS_STATUS);
+
+    // 初始布局（WM_SIZE 会再排一次）。
+    RECT rc{};
+    GetClientRect(recordsWnd_, &rc);
+    SendMessageW(recordsWnd_, WM_SIZE, 0, MAKELPARAM(rc.right, rc.bottom));
+    ShowWindow(recordsWnd_, SW_SHOW);
+    UpdateWindow(recordsWnd_);
+    if (recordsBtn_) InvalidateRect(recordsBtn_, nullptr, TRUE);
+    if (!recordStore_.IsOpen()) {
+        SetRecordsStatus(L"记录数据库未打开（本次运行不保存识别记录）。");
+    }
+    RefreshRecordsList();
+}
+
+void App::CloseRecordsWindow() {
+    if (recordsWnd_ != nullptr && IsWindow(recordsWnd_)) {
+        DestroyWindow(recordsWnd_);
+    }
+    recordsWnd_ = nullptr;
+    recordsList_ = nullptr;
+    recordsWithTimeCheck_ = nullptr;
+    recordsStatus_ = nullptr;
+    recordsRows_.clear();
+    if (recordsBtn_) InvalidateRect(recordsBtn_, nullptr, TRUE);
+}
+
+void App::SetRecordsStatus(const std::wstring& text) {
+    if (recordsStatus_ != nullptr && IsWindow(recordsStatus_)) {
+        SetWindowTextW(recordsStatus_, text.c_str());
+    }
+}
+
+// 从数据库读出全部记录填进列表：每行「北京时间<TAB>文本」，按时间倒序（新的在前）。
+void App::RefreshRecordsList() {
+    if (recordsList_ == nullptr || !IsWindow(recordsList_)) return;
+    std::vector<RecordRow> rows;
+    std::wstring error;
+    if (!recordStore_.List(&rows, &error)) {
+        SetRecordsStatus(L"读取记录失败：" + error);
+        return;
+    }
+    recordsRows_ = std::move(rows);
+    SendMessageW(recordsList_, LB_RESETCONTENT, 0, 0);
+    for (const RecordRow& row : recordsRows_) {
+        // 列表项本身只存时间；文本按行号从 recordsRows_ 取（保留换行，导出时用原文）。
+        const std::wstring time = RecordStore::FormatBeijingTime(row.unixSeconds);
+        SendMessageW(recordsList_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(time.c_str()));
+    }
+    SetRecordsStatus(std::to_wstring(recordsRows_.size()) + L" 条记录（每分钟一条，北京时间）· " +
+                     (recordDbPath_.empty() ? std::wstring(L"未打开数据库")
+                                            : std::wstring(L"数据库：") + recordDbPath_));
+    // 标题与实时转录窗口一样带实时信息：识别记录  共 N 条。
+    if (recordsWnd_ != nullptr && IsWindow(recordsWnd_)) {
+        SetWindowTextW(recordsWnd_,
+                       (L"识别记录  共 " + std::to_wstring(recordsRows_.size()) + L" 条").c_str());
+    }
+}
+
+// 选中的记录；未选任何行时返回空（导出按“全部”处理由调用方决定）。
+std::vector<RecordRow> App::SelectedRecords() const {
+    std::vector<RecordRow> out;
+    if (recordsList_ == nullptr || !IsWindow(recordsList_)) return out;
+    const int count = static_cast<int>(SendMessageW(recordsList_, LB_GETCOUNT, 0, 0));
+    for (int i = 0; i < count; ++i) {
+        if (SendMessageW(recordsList_, LB_GETSEL, static_cast<WPARAM>(i), 0) != 0 &&
+            static_cast<size_t>(i) < recordsRows_.size()) {
+            out.push_back(recordsRows_[static_cast<size_t>(i)]);
+        }
+    }
+    return out;
+}
+
+// 导出为 TXT 或 JSON。勾选「导出时包含时间」时带北京时间，否则只有文本。
+// 没有选中任何行时导出全部；按时间正序（旧的在前）写出。
+void App::ExportRecords(bool asJson) {
+    if (!recordStore_.IsOpen()) {
+        SetRecordsStatus(L"记录数据库未打开，无法导出。");
+        return;
+    }
+    std::vector<RecordRow> rows = SelectedRecords();
+    if (rows.empty()) rows = recordsRows_;
+    if (rows.empty()) {
+        SetRecordsStatus(L"没有可导出的记录。");
+        return;
+    }
+    std::reverse(rows.begin(), rows.end());
+    const bool withTime =
+        recordsWithTimeCheck_ != nullptr &&
+        SendMessageW(recordsWithTimeCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+    wchar_t fileBuf[MAX_PATH] = {};
+    wcsncpy_s(fileBuf, asJson ? L"识别记录.json" : L"识别记录.txt", _TRUNCATE);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = recordsWnd_;
+    ofn.lpstrFilter = asJson ? L"JSON 文件 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
+                             : L"文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = asJson ? L"json" : L"txt";
+    ofn.lpstrTitle = asJson ? L"导出识别记录（JSON）" : L"导出识别记录（TXT）";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&ofn)) return;  // 用户取消
+
+    std::wstring error;
+    bool ok = false;
+    if (asJson) {
+        ok = WriteUtf8File(fileBuf, RecordStore::ExportJson(rows, withTime), &error);
+    } else {
+        ok = WriteUtf8File(fileBuf, Utf8Encode(RecordStore::ExportTxt(rows, withTime)), &error);
+    }
+    if (!ok) {
+        SetRecordsStatus(error);
+        return;
+    }
+    SetRecordsStatus(std::to_wstring(rows.size()) + L" 条记录已导出到 " + fileBuf +
+                     (withTime ? L"（含时间）" : L"（不含时间）"));
+}
+
+void App::DeleteSelectedRecords() {
+    if (!recordStore_.IsOpen() || recordsList_ == nullptr || !IsWindow(recordsList_)) return;
+    const std::vector<RecordRow> selected = SelectedRecords();
+    if (selected.empty()) {
+        SetRecordsStatus(L"请先在列表里选中要删除的记录。");
+        return;
+    }
+    std::vector<long long> ids;
+    ids.reserve(selected.size());
+    for (const RecordRow& row : selected) ids.push_back(row.id);
+    std::wstring error;
+    if (!recordStore_.Delete(ids, &error)) {
+        SetRecordsStatus(L"删除失败：" + error);
+        return;
+    }
+    RefreshRecordsList();
+    SetRecordsStatus(L"已删除 " + std::to_wstring(ids.size()) + L" 条记录。");
+}
+
+void App::ClearAllRecords() {
+    if (!recordStore_.IsOpen()) return;
+    if (recordsRows_.empty()) {
+        SetRecordsStatus(L"没有可清空的记录。");
+        return;
+    }
+    if (MessageBoxW(recordsWnd_, L"确定清空全部识别记录？此操作不可撤销。", L"清空识别记录",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+    std::wstring error;
+    if (!recordStore_.Clear(&error)) {
+        SetRecordsStatus(L"清空失败：" + error);
+        return;
+    }
+    RefreshRecordsList();
+    SetRecordsStatus(L"已清空全部记录。");
+}
+
+// 识别记录窗口：布局、按钮命令与销毁。
+LRESULT CALLBACK App::RecordsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        app = static_cast<App*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        return TRUE;
+    }
+    if (app == nullptr) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+        case WM_SIZE: {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int W = rc.right;
+            const int H = rc.bottom;
+            const int pad = app->S(12);
+            const int barH = app->S(32);
+            const int statusH = app->S(22);
+            const int barY = H - pad - statusH - app->S(6) - barH;
+            const int listH = max(40, barY - pad - app->S(8));
+            if (app->recordsList_) {
+                MoveWindow(app->recordsList_, pad, pad, max(40, W - pad * 2), listH, TRUE);
+            }
+            // 按钮行：导出 TXT / 导出 JSON / 包含时间 / 删除所选 / 清空全部 / 刷新
+            int x = pad;
+            const int gap = app->S(8);
+            const int btnH = barH;
+            struct Item {
+                HWND h;
+                int w;
+            };
+            const Item items[] = {
+                {GetDlgItem(hwnd, IDC_RECORDS_EXPORT_TXT), app->S(92)},
+                {GetDlgItem(hwnd, IDC_RECORDS_EXPORT_JSON), app->S(100)},
+                {app->recordsWithTimeCheck_, app->S(132)},
+                {GetDlgItem(hwnd, IDC_RECORDS_DELETE), app->S(88)},
+                {GetDlgItem(hwnd, IDC_RECORDS_CLEAR), app->S(88)},
+                {GetDlgItem(hwnd, IDC_RECORDS_REFRESH), app->S(64)},
+            };
+            for (const Item& it : items) {
+                if (it.h) MoveWindow(it.h, x, barY, it.w, btnH, TRUE);
+                x += it.w + gap;
+            }
+            if (app->recordsStatus_) {
+                MoveWindow(app->recordsStatus_, pad, H - pad - statusH, max(40, W - pad * 2), statusH,
+                           TRUE);
+            }
+            return 0;
+        }
+        case WM_DRAWITEM:
+            if (reinterpret_cast<const DRAWITEMSTRUCT*>(lp)->CtlID == IDC_RECORDS_LIST) {
+                gp::Graphics g(reinterpret_cast<const DRAWITEMSTRUCT*>(lp)->hDC);
+                g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+                g.SetTextRenderingHint(gp::TextRenderingHintClearTypeGridFit);
+                app->DrawRecordItem(g, *reinterpret_cast<const DRAWITEMSTRUCT*>(lp),
+                                    reinterpret_cast<const DRAWITEMSTRUCT*>(lp)->rcItem);
+                return TRUE;
+            }
+            return FALSE;
+        case WM_COMMAND: {
+            const int id = LOWORD(wp);
+            if (HIWORD(wp) != BN_CLICKED) return 0;
+            switch (id) {
+                case IDC_RECORDS_EXPORT_TXT: app->ExportRecords(false); return 0;
+                case IDC_RECORDS_EXPORT_JSON: app->ExportRecords(true); return 0;
+                case IDC_RECORDS_DELETE: app->DeleteSelectedRecords(); return 0;
+                case IDC_RECORDS_CLEAR: app->ClearAllRecords(); return 0;
+                case IDC_RECORDS_REFRESH: app->RefreshRecordsList(); return 0;
+                default: return 0;
+            }
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (app->recordsWnd_ == hwnd) {
+                app->recordsWnd_ = nullptr;
+                app->recordsList_ = nullptr;
+                app->recordsWithTimeCheck_ = nullptr;
+                app->recordsStatus_ = nullptr;
+                app->recordsRows_.clear();
+                if (app->recordsBtn_) InvalidateRect(app->recordsBtn_, nullptr, TRUE);
+            }
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+// 记录列表的一行：左侧北京时间（加粗），右侧文本。文本保留原文换行，最多两行；
+// 一行放不下时按词折行，两行仍放不下的部分以 "...." 结尾。
+void App::DrawRecordItem(gp::Graphics& g, const DRAWITEMSTRUCT& item, const RECT& r) {
+    const int index = static_cast<int>(item.itemID);
+    if (index < 0 || static_cast<size_t>(index) >= recordsRows_.size() || !fonts_) return;
+    const RecordRow& row = recordsRows_[static_cast<size_t>(index)];
+    const bool selected = (item.itemState & ODS_SELECTED) != 0;
+    const bool focused = (item.itemState & ODS_FOCUS) != 0;
+    const gp::Color fill = selected ? Col::AccentSoft : Col::Surface;
+    FillRectColor(g, fill, r);
+    if (focused) {
+        DrawRounded(g, Col::Accent, ToRectF(r), 0.0f, 1.0f);
+    }
+    const int padX = S(10);
+    const int timeW = S(128);
+    const int lineH = S(20);
+    const int top = r.top + S(6);
+    // 时间列：垂直居中。
+    DrawLabel(g, RecordStore::FormatBeijingTime(row.unixSeconds), *fonts_->bodyBold,
+              selected ? Col::AccentInk : Col::Muted,
+              gp::RectF(static_cast<float>(r.left + padX), static_cast<float>(r.top),
+                        static_cast<float>(timeW), static_cast<float>(r.bottom - r.top)),
+              gp::StringAlignmentNear, gp::StringAlignmentCenter, false);
+
+    // 文本列：按可用宽度折成最多两行。
+    const int textLeft = r.left + padX + timeW + S(8);
+    const float maxW = static_cast<float>(max(20, static_cast<int>(r.right) - textLeft - padX));
+    const gp::Font& font = *fonts_->body;
+    const gp::StringFormat measureFormat(gp::StringFormat::GenericTypographic());
+    auto widthOf = [&](std::wstring_view text) {
+        if (text.empty()) return 0.0f;
+        gp::RectF bounds;
+        g.MeasureString(text.data(), static_cast<INT>(text.size()), &font,
+                        gp::PointF(0.0f, 0.0f), &measureFormat, &bounds);
+        return bounds.Width;
+    };
+    // 原文按换行拆段；每段再按宽度折行（英文优先在空格处断开，中文逐字）。
+    std::vector<std::wstring> lines;
+    bool truncated = false;
+    const std::wstring text = row.text;
+    size_t pos = 0;
+    auto pushWrapped = [&](std::wstring_view seg) {
+        size_t i = 0;
+        while (i < seg.size()) {
+            if (lines.size() >= 2) {
+                truncated = true;
+                return;
+            }
+            // 找能放进一行的最长前缀。
+            size_t lo = i + 1;
+            size_t hi = seg.size();
+            size_t best = i + 1;
+            // 先试整段，常见情况不用二分。
+            if (widthOf(seg.substr(i)) <= maxW) {
+                best = seg.size();
+            } else {
+                while (lo <= hi) {
+                    const size_t mid = lo + (hi - lo) / 2;
+                    if (widthOf(seg.substr(i, mid - i)) <= maxW) {
+                        best = mid;
+                        lo = mid + 1;
+                    } else {
+                        if (mid == 0) break;
+                        hi = mid - 1;
+                    }
+                }
+                // 英文：退到最近的空格处断开，避免把单词劈开。
+                size_t breakAt = best;
+                if (breakAt < seg.size() && seg[breakAt] != L' ') {
+                    size_t sp = breakAt;
+                    while (sp > i + 1 && seg[sp - 1] != L' ') --sp;
+                    if (sp > i + 1) breakAt = sp;
+                }
+                best = breakAt;
+            }
+            lines.emplace_back(seg.substr(i, best - i));
+            i = best;
+            while (i < seg.size() && seg[i] == L' ') ++i;  // 折行处的空格不带到下一行
+        }
+    };
+    while (pos <= text.size() && !truncated) {
+        size_t nl = pos;
+        while (nl < text.size() && text[nl] != L'\r' && text[nl] != L'\n') ++nl;
+        pushWrapped(std::wstring_view(text).substr(pos, nl - pos));
+        if (nl >= text.size()) break;
+        pos = nl + 1;
+        if (pos < text.size() && text[pos - 1] == L'\r' && text[pos] == L'\n') ++pos;
+    }
+    if (truncated && !lines.empty()) {
+        std::wstring& last = lines.back();
+        const std::wstring dots = L"....";
+        // 留出 "...." 的宽度。
+        const float dotsW = widthOf(dots);
+        while (!last.empty() && widthOf(last) + dotsW > maxW) last.pop_back();
+        last += dots;
+    }
+    for (size_t i = 0; i < lines.size(); ++i) {
+        DrawLabel(g, lines[i], font, Col::Ink,
+                  gp::RectF(static_cast<float>(textLeft), static_cast<float>(top + static_cast<int>(i) * lineH),
+                            maxW, static_cast<float>(lineH)),
+                  gp::StringAlignmentNear, gp::StringAlignmentCenter, false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ollama 翻译设置（地址 / 模型名 / Key）
+// ---------------------------------------------------------------------------
+
+// 弹窗里三个输入框的内容，父窗口在 WM_COMMAND 里读取。
+struct OllamaDialogData {
+    std::wstring url;
+    std::wstring model;
+    std::wstring key;
+    bool accepted = false;
+};
+
+// 模态对话框：三个标签 + 三个输入框 + 确定/取消。Key 用密码框显示。
+LRESULT CALLBACK App::OllamaDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    App* app = reinterpret_cast<App*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    if (app == nullptr) return DefWindowProcW(hwnd, msg, wp, lp);
+    auto* data = reinterpret_cast<OllamaDialogData*>(GetPropW(hwnd, L"MidKeyOllamaData"));
+    switch (msg) {
+        case WM_CREATE: {
+            HFONT font = app->fontName_ ? app->fontName_
+                                        : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+            auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x,
+                            int y, int w, int h) {
+                HWND child = CreateWindowExW(
+                    (style & ES_PASSWORD) ? WS_EX_CLIENTEDGE : 0, cls, text,
+                    WS_CHILD | WS_VISIBLE | style, app->S(x), app->S(y), app->S(w), app->S(h), hwnd,
+                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), app->instance_, nullptr);
+                if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+                return child;
+            };
+            // 客户区 520 x 226（dip）：三行输入 + 说明 + 底部确定/取消。
+            make(L"STATIC", L"Ollama 地址：", SS_LEFT, -1, 16, 22, 96, 22);
+            HWND urlEdit = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, IDC_OLLAMA_URL, 116, 18, 388, 28);
+            make(L"STATIC", L"模型名：", SS_LEFT, -1, 16, 64, 96, 22);
+            HWND modelEdit = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, IDC_OLLAMA_MODEL, 116, 60, 388, 28);
+            make(L"STATIC", L"Key（可选）：", SS_LEFT, -1, 16, 106, 96, 22);
+            HWND keyEdit = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, IDC_OLLAMA_KEY,
+                                116, 102, 388, 28);
+            make(L"STATIC", L"本机 Ollama 不需要 Key；留空即不发送。", SS_LEFT, -1, 116, 138, 388, 20);
+            make(L"BUTTON", L"确定", WS_TABSTOP | BS_PUSHBUTTON | BS_DEFPUSHBUTTON, IDC_OLLAMA_OK, 304, 176,
+                 96, 34);
+            make(L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON, IDC_OLLAMA_CANCEL, 408, 176, 96, 34);
+            SendMessageW(urlEdit, EM_SETLIMITTEXT, static_cast<WPARAM>(kMaxOllamaUrlChars), 0);
+            SendMessageW(modelEdit, EM_SETLIMITTEXT, static_cast<WPARAM>(kMaxOllamaModelChars), 0);
+            SendMessageW(keyEdit, EM_SETLIMITTEXT, static_cast<WPARAM>(kMaxOllamaKeyChars), 0);
+            SetFocus(urlEdit);
+            return 0;
+        }
+        case WM_COMMAND: {
+            const int id = LOWORD(wp);
+            if (id == IDC_OLLAMA_OK || id == IDC_OLLAMA_CANCEL) {
+                if (id == IDC_OLLAMA_OK && data != nullptr) {
+                    data->url = Trim(GetControlText(GetDlgItem(hwnd, IDC_OLLAMA_URL)));
+                    data->model = Trim(GetControlText(GetDlgItem(hwnd, IDC_OLLAMA_MODEL)));
+                    data->key = Trim(GetControlText(GetDlgItem(hwnd, IDC_OLLAMA_KEY)));
+                    data->accepted = true;
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            return 0;
+        }
+        case WM_USER: {
+            // 父窗口在对话框显示后把初始值填进来（避免 WM_CREATE 里拿不到 data）。
+            if (data != nullptr) {
+                SetWindowTextW(GetDlgItem(hwnd, IDC_OLLAMA_URL), data->url.c_str());
+                SetWindowTextW(GetDlgItem(hwnd, IDC_OLLAMA_MODEL), data->model.c_str());
+                SetWindowTextW(GetDlgItem(hwnd, IDC_OLLAMA_KEY), data->key.c_str());
+                SendMessageW(GetDlgItem(hwnd, IDC_OLLAMA_URL), EM_SETSEL, 0, -1);
+                SetFocus(GetDlgItem(hwnd, IDC_OLLAMA_URL));
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            RemovePropW(hwnd, L"MidKeyOllamaData");
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+// 「设置」按钮：弹出对话框修改 Ollama 地址 / 模型名 / Key，确定后校验并立即保存。
+void App::OnOllamaSettingsButton() {
+    OllamaDialogData data;
+    data.url = settings_.voice.ollamaBaseUrl;
+    data.model = settings_.voice.ollamaModel;
+    data.key = settings_.voice.ollamaApiKey;
+
+    // 模态：自己跑一个小消息循环，主窗口在此期间不可操作；钩子消息照常分发（不丢按键）。
+    const bool wasEnabled = IsWindowEnabled(hwnd_);
+    EnableWindow(hwnd_, FALSE);
+    RECT owner{};
+    GetWindowRect(hwnd_, &owner);
+    // CreateWindowExW 的宽高含标题栏和边框：按客户区 520 x 226 换算成窗口尺寸，
+    // 否则内容区比预期矮，底部的确定/取消按钮会被裁掉。
+    const DWORD dlgStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    const DWORD dlgExStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+    RECT wr = RectXYWH(0, 0, S(520), S(226));
+    AdjustWindowForDpi(&wr, dlgStyle, FALSE, dlgExStyle, dpi_);
+    const int w = wr.right - wr.left;
+    const int h = wr.bottom - wr.top;
+    const int x = owner.left + ((owner.right - owner.left) - w) / 2;
+    const int y = owner.top + ((owner.bottom - owner.top) - h) / 2;
+    HWND dlg = CreateWindowExW(dlgExStyle, kOllamaDialogClass, L"翻译设置", dlgStyle, x, y, w, h, hwnd_,
+                               nullptr, instance_, this);
+    if (dlg == nullptr) {
+        EnableWindow(hwnd_, wasEnabled);
+        SetNotice(NoticeKind::Error, L"无法打开 Ollama 设置窗口。", 2600);
+        return;
+    }
+    SetPropW(dlg, L"MidKeyOllamaData", reinterpret_cast<HANDLE>(&data));
+    SetWindowTextW(dlg, L"翻译设置");
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SendMessageW(dlg, WM_USER, 0, 0);
+    MSG msg{};
+    while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (IsDialogMessageW(dlg, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(hwnd_, TRUE);
+    SetForegroundWindow(hwnd_);
+    if (!data.accepted) return;
+
+    // 用现有校验规则检查（地址/模型不能为空、不能含控制字符、长度上限）。
+    Settings candidate = settings_;
+    candidate.voice.ollamaBaseUrl = data.url;
+    candidate.voice.ollamaModel = data.model;
+    candidate.voice.ollamaApiKey = data.key;
+    std::wstring error;
+    if (!ValidateSettings(candidate, nullptr, &error)) {
+        MessageBoxW(hwnd_, error.c_str(), L"Ollama 设置未保存", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    settings_ = candidate;
+    MarkDirty();
+    // 翻译设置变了：下次翻译用新值。
+    ResetTranslationState();
+    if (SaveInternal(false)) {
+        SetNotice(NoticeKind::Success, L"Ollama 设置已保存：" + settings_.voice.ollamaBaseUrl + L" · " +
+                                           settings_.voice.ollamaModel, 3200);
+    }
 }
 
 bool App::IsOwnWindow(HWND w) const {
@@ -3671,7 +4570,7 @@ std::wstring App::WindowTitleOf(HWND w) const {
 // 找到本程序之外最近使用过的顶层窗口，用于“开始监听”时本程序在前台的情况下确定默认目标。
 HWND App::FindExternalTargetWindow() const {
     for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
-        if (h == hwnd_ || h == voiceHud_ || h == transcriptWnd_) continue;
+        if (h == hwnd_ || h == voiceHud_ || h == transcriptWnd_ || h == recordsWnd_) continue;
         if (!IsWindowVisible(h)) continue;
         const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         if ((ex & WS_EX_TOOLWINDOW) != 0) continue;
@@ -3693,6 +4592,7 @@ HWND App::FindExternalTargetWindow() const {
 }
 
 void App::OnTrackTimer() {
+    FlushPendingTranslation(false);
     // 连续监听期间跟踪前台窗口（不切到本程序）：切换后把后续识别结果键入新窗口。
     if (!voiceRecording_ || voiceStopping_) return;
     // 连续监听中，云端会话可能被对端结束（或引擎 stdout 意外 EOF）：此时录音还在继续，
@@ -3701,7 +4601,15 @@ void App::OnTrackTimer() {
     if (voiceListening_ && voiceStream_ &&
         (voiceStream_->SessionFinished() || voiceStream_->EngineExited())) {
         // 云端会话已结束（或引擎 stdout 已 EOF）：收尾并等待引擎最终结果；
-        // OnVoiceRecognized 会因仍在连续监听而自动开下一个会话续听。
+        // 标记为自动重启，OnVoiceRecognized 会开下一个会话续听。
+        voiceAutoRestart_ = true;
+        StopVoiceRecording(true);
+        return;
+    }
+    if (voiceListening_ && GetTickCount64() - voiceStartTick_ >= kListenSessionMaxMs) {
+        // 单个会话已到 5 分钟上限：主动收尾（已识别文本会并入累计），随后自动开新会话。
+        // 用户没有点“停止监听”，所以走的是自动续听路径，监听不会中断。
+        voiceAutoRestart_ = true;
         StopVoiceRecording(true);
         return;
     }
@@ -3726,6 +4634,8 @@ void App::OnTrackTimer() {
 
 // 实时字幕小窗：屏幕右上角（工作区内）显示“正在听…”/实时识别文本/矫正后的文本。
 void App::PositionVoiceHud() {
+    // 「显示右上角监听窗口」关掉时不创建小窗。
+    if (!settings_.voice.showHud) return;
     if (!voiceHud_) {
         voiceHud_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
                                         WS_EX_LAYERED,
@@ -4197,7 +5107,7 @@ void App::PaintScene(gp::Graphics& g, int width, int height) {
         const std::wstring voiceHint =
             (voiceRecording_ && !voiceStopping_)
                 ? (voiceListening_ ? std::wstring(L"正在连续监听：边识别边输出；再点「停止监听」或按 Esc 结束")
-                                   : std::wstring(L"正在录音：松开语音热键结束（Esc 取消）；右上角实时显示，可同时看实时转录窗口"))
+                                   : std::wstring(L"正在录音：松开语音热键结束（Esc 取消）；可同时看实时转录窗口"))
                 : std::wstring(L"按住语音热键说话，松开识别并键入目标窗口；或点「开始监听」连续识别到手动停止");
         DrawLabel(g, voiceHint, *fonts_->smallText, Col::Muted, ToRectF(rcVoiceHint_),
                   gp::StringAlignmentNear, gp::StringAlignmentCenter, true);
@@ -4378,6 +5288,23 @@ void App::OnDrawItem(const DRAWITEMSTRUCT* item) {
                 const float borderWidth = focused ? (selected ? 2.0f : 1.5f) : (selected ? 1.2f : 1.0f);
                 DrawRounded(g, border, ToRectF(r), static_cast<float>(S(8)), borderWidth);
                 DrawLabel(g, label, *font, text, ToRectF(r), gp::StringAlignmentCenter,
+                          gp::StringAlignmentCenter, false);
+            }
+            break;
+        case IDC_OLLAMA_BTN:
+            pill(L"设置", false, settings_.voice.h5Enabled, *fonts_->button);
+            break;
+        case IDC_RECORDS_BTN:
+            {
+                const bool open = recordsWnd_ != nullptr && IsWindow(recordsWnd_) &&
+                                  IsWindowVisible(recordsWnd_);
+                FillRounded(g, open ? (pressed ? Col::AccentSoftHover : Col::AccentSoft)
+                                    : (pressed ? Col::FieldPressed : (hover ? Col::FieldHover : Col::Field)),
+                            ToRectF(r), static_cast<float>(S(8)));
+                DrawRounded(g, (open || focused) ? Col::Accent : Col::Border, ToRectF(r),
+                            static_cast<float>(S(8)), focused ? 1.4f : 1.0f);
+                DrawLabel(g, open ? L"关闭记录" : L"识别记录", *fonts_->button,
+                          open ? Col::AccentInk : Col::Ink, ToRectF(r), gp::StringAlignmentCenter,
                           gp::StringAlignmentCenter, false);
             }
             break;

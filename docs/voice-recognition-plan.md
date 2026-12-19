@@ -4,9 +4,10 @@
 不引入 Whisper 或任何自研 ASR。按住语音宏的热键说话，录音通过命名管道实时喂给引擎，
 一边识别一边在屏幕右上角显示中间结果，松开后等待引擎的最终矫正文本并键入目标窗口。
 
-除了按住说话，语音宏还支持 **连续监听**（「开始监听」按钮，不用按热键）、**实时转录窗口**
-（多行编辑框，识别实时追加、可在前部手动修正不被覆盖）、**输出到 H5 字幕页**（本地 HTTP
-`127.0.0.1:<port>`，透明字幕页，每段最多 20 字，可选 **Ollama 双语翻译**）。
+除了按住说话，语音宏还支持 **连续监听**（「开始监听」按钮，不用按热键，单个会话最长 5 分钟后
+自动重启引擎续听）、**实时转录窗口**（多行编辑框，识别实时追加、可在前部手动修正不被覆盖，
+标题显示字数与速度）、**输出到 H5 字幕页**（本地 HTTP `127.0.0.1:<port>`，透明字幕页，每段最多
+20 字，可选 **Ollama 双语翻译**）、**识别记录**（本地 SQLite，每分钟一条，可导出 TXT / JSON）。
 
 ## 1. 引擎来源与提取
 
@@ -108,13 +109,15 @@ MidKey.exe                                     ImeService.exe --test-sami --wav 
 全局配置：
 
 ```json
-"voice": {"enabled": true, "engineExe": ""},
+"voice": {"enabled": true, "engineExe": "", "showHud": true},
 "h5": {"enabled": false, "port": 8765, "translate": false,
-       "ollamaBaseUrl": "http://127.0.0.1:11434", "ollamaModel": "hy-mt3:1.8b-q8_0"}
+       "ollamaUrl": "http://127.0.0.1:11434", "ollamaModel": "hy-mt3:1.8b-q8_0", "ollamaKey": ""}
 ```
 
-`engineExe` 为空时使用 `<MidKey.exe 目录>\doubao-asr\ImeService.exe`。`h5.enabled` 开启本地
-H5 字幕页（只监听 `127.0.0.1:h5Port`）；`h5.translate` 开启 Ollama 翻译。
+`engineExe` 为空时使用 `<MidKey.exe 目录>\doubao-asr\ImeService.exe`。`voice.showHud` 控制录音/
+监听期间屏幕右上角的实时字幕小窗是否显示。`h5.enabled` 开启本地 H5 字幕页（只监听
+`127.0.0.1:h5Port`）；`h5.translate` 开启 Ollama 翻译；`h5.ollamaKey` 可选，非空时请求带
+`Authorization: Bearer <key>`（本机 Ollama 不需要）。
 
 ### 校验规则（`core.cpp`）
 
@@ -122,7 +125,8 @@ H5 字幕页（只监听 `127.0.0.1:h5Port`）；`h5.translate` 开启 Ollama �
 - 语音热键不能与文本触发键（键盘类型、同 modifiers + key）冲突，也不能和别的语音宏重复；
   新增语音宏的默认热键从候选列表里取第一个未被占用的组合；界面录制冲突热键会被拒绝并恢复原值。
 - `maxRecordSeconds` 1–120（兼容旧配置）；`micDevice` 最长 256 字符且不能含控制字符。
-- `h5.port` 1–65535（默认 8765）；`h5.ollamaBaseUrl` / `ollamaModel` 非空。
+- `h5.port` 1–65535（默认 8765）；`h5.ollamaUrl` / `ollamaModel` 非空（分别 ≤512 / ≤128 字符、
+  不含控制字符）；`h5.ollamaKey` 可选，≤512 字符且不含控制字符。
 - 文本宏原有校验不变（文本 ≤ 4096 UTF-16 单元、名称 ≤ 32 字符且不重名、最多 50 个宏）。
 
 ## 5. 交互流程（`src/app.cpp`）
@@ -131,7 +135,8 @@ H5 字幕页（只监听 `127.0.0.1:h5Port`）；`h5.translate` 开启 Ollama �
    `Ctrl+Alt+空格 → Shift+Alt+空格 → Ctrl+Shift+Alt+空格 → Ctrl+Alt+F9…F12` 里取第一个未被占用的。
 2. **语音面板**：选中语音宏后右侧显示「语音热键（按住说话，松开识别）」按钮、麦克风下拉
    （「系统默认麦克风」+ `ListMicDevices()`）、其右侧的「开始监听」和「实时转录」按钮、
-   「输出到 H5 字幕页」复选框 + 端口输入框 + 「翻译（Ollama 双语）」复选框；文本内容框隐藏。
+   「输出到 H5 字幕页」复选框 + 端口输入框 + 「翻译（Ollama 双语）」复选框 + 「设置」按钮、
+   「显示右上角监听窗口」复选框 + 「识别记录」按钮；文本内容框隐藏。
    最小窗口高度 680 dip 以容纳新增控件（语音面板与下方触发键区域不重叠）。
 3. **录制语音热键**：点语音热键按钮（或语音宏下的「触发按键」按钮）→「请按下新热键…」，按下
    「修饰键 + 主键」即写入并立即保存；`Esc` 取消；录制期间键盘钩子吞掉所有按键避免误输入。
@@ -147,10 +152,14 @@ H5 字幕页（只监听 `127.0.0.1:h5Port`）；`h5.translate` 开启 Ollama �
    → `PcmRecorder::Start` → 创建 `DoubaoStream` 并 `Start(engine)` → 设置 PCM/中间/快照回调 →
    创建并显示右上角 HUD。**没有最长录音定时器**。真实引擎一个会话会持续累积输出直到管道 EOF，
    所以「开始监听」期间停顿后自动续说，文字一直往后累积；再次点「停止监听」或按 `Esc`（或意外
-   断流）才会 EOF 收尾。`OnTrackTimer` 发现 `DoubaoStream::SessionFinished()`（云端给了
-   `[finished: 1]`）或 `EngineExited()`（引擎 stdout EOF）时主动 `StopVoiceRecording(true)`，
-   收尾后由 `OnVoiceRecognized` 自动开下一个会话续听，不会出现“识别到一定时间就停了”。`StartVoiceRecording` 把上次的累积文本作为 `voiceSessionPrefix_`，
-   新一轮输出拼在其后（转录窗口里已有的内容不会被清空）。
+   断流）才会 EOF 收尾。`OnTrackTimer` 在三种情况下置 `voiceAutoRestart_` 后主动
+   `StopVoiceRecording(true)`：`DoubaoStream::SessionFinished()`（云端给了 `[finished: 1]`）、
+   `EngineExited()`（引擎 stdout EOF）、或会话已满 `kListenSessionMaxMs`（5 分钟，本地兜底：
+   云端停掉时既不给结束标记也不断开，只能按时长发现）。`OnVoiceRecognized` 看到
+   `voiceAutoRestart_` 就走续听路径（即使本轮收尾超时/出错也续听），自动开下一个会话，
+   不会出现“识别到一定时间就停了”。`StartVoiceRecording` 把上次的累积文本作为
+   `voiceSessionPrefix_`，新一轮输出拼在其后（转录窗口里已有的内容不会被清空）。
+   注意区分：用户点「停止监听」走 `voiceListenStopPending_`，不会续听。
 6. **松开**：`PcmRecorder::Stop()` 取回整段 PCM；不足 0.4 秒（`kMinVoicePcmBytes`）或 RMS < -90 dBFS
    视为没说话，取消引擎并提示；否则工作线程调 `stream->Finish(audioMs + 25000, …)` 等最终结果，
    完成后 `PostMessage(kMsgVoiceRecognized)`。
@@ -162,31 +171,51 @@ H5 字幕页（只监听 `127.0.0.1:h5Port`）；`h5.translate` 开启 Ollama �
 9. **实时转录窗口**（`MidKey.Transcript.v1` + 多行 `EDIT`）：`UpdateTranscriptWindow(fullText)`
    用 `MergeTranscript(base, ours, theirs)` 三路合并——程序只替换未定稿尾部，用户在前部的手动
    修改优先保留，引擎新增内容追加到末尾；不抢焦点、光标在末尾时跟随末尾，光标在中间/有选区
-   时保持相对位置（映射到新文本）。
+   时保持相对位置（映射到新文本）。标题由 `UpdateTranscriptTitle()` 刷新为
+   `实时转录  字数：N 个  速度：X.X 个/秒`：字数用 `CountChars`（代理对算一个）；速度 = 字数 ÷
+   累计说话时长（`transcriptSpokenMs_` + 正在进行的这一轮），录音中每 400ms 刷新一次。
 10. **H5 字幕页**（`src/h5.cpp`）：`H5Server` 用 Winsock 监听 `127.0.0.1:<port>`，提供 `/`（内嵌
    单页 HTML/CSS/JS，每 200ms 轮询 `/api/state`）、`/api/state`（`original`/`translation`/
    `listening`/`translating`/`seq`）、`/healthz`。字幕样式：页面全透明、无卡片/边框/底色/动画，
    底部居中只显示译文（clamp 26–44px）与原文（clamp 16–24px），文本没变不碰 DOM（不闪烁）。
    `tailSubtitles` 控制每段最多 20 字：按句末标点（。！？；… ! ? 以及后跟空白/引号的 . ;）切句，
    默认只显示最后一句；最后一句 ≤8 字且前面还有句子时带上前一句凑成两句，总长仍截到 20 字。
-   取消勾选/退出时停止服务。
-11. **Ollama 翻译**：`RequestTranslation` 在后台线程调用 `<ollamaBaseUrl>/api/chat`（`stream:false`，
+   译文行不按 20 字截断（`tailTranslation`，上限 160 字符），因为 20 字原文的英文译文天然更长。
+   显示去抖：新文本要连续稳定 `SETTLE_MS`（320ms）才写入 DOM（当前为空时立即显示），避免引擎
+   中间结果逐字跳动造成闪烁。取消勾选/退出时停止服务。
+11. **Ollama 翻译**：`SendTranslation` 在后台线程调用 `<ollamaUrl>/api/chat`（`stream:false`，
    system 提示「专业的视频字幕翻译，只输出译文本身」，`hy-mt` 模型带 options），原文含汉字且无
-   假名/谚文时译为英文，否则译为简体中文；译文写回 `h5State_.translation` 并推送。`force=false`
-   时只在原文变化且稳定后请求。
-12. **托盘**：右键菜单「启用语音宏」切换 `voice.enabled`，并取消进行中的语音会话。
-13. **退出/停用**：`SetEnabled(false)`、`OnDestroy`、`~App` 都会先停录音、取消引擎、join 工作线程、
-    停止 H5 服务与翻译线程、销毁转录窗口与 HUD。
+   假名/谚文时译为英文，否则译为简体中文；译文写回 `h5State_.translation` 并推送。节流规则：
+   - 只翻译字幕页显示的那一段（`SubtitleTail`，最多 20 字），不送整段累计全文。
+   - `RequestTranslation(force=false)` 只记候选，原文稳定 `kTranslateSettleMs`（800ms）后由
+     `FlushPendingTranslation` 发出；本轮结束拿到最终结果时 `force=true` 立即翻译。
+   - 去掉标点/空白后与上次相同（`NormalizeForTranslate`）不重翻。
+   - 同一时间只保留一个翻译线程，期间的新文本在 `OnTranslateDone` 里续跑，不并发。
+   - 「设置」按钮弹出对话框改地址 / 模型名 / Key，经 `ValidateSettings` 校验后立即保存。
+12. **识别记录**（`src/records.cpp`）：`RecordStore`（SQLite，`<数据目录>\records.db`，表
+   `records(id, minute UNIQUE, text, updated_at)`）。`SaveRecordSnapshot` 在每次识别文本更新时
+   调用（实时快照最多每秒写一次，本轮结束时立即写）。`MinuteSplitter` 把引擎给的累计全文切成
+   「每分钟新增」：记住已归入之前各分钟的文本，跨分钟时以上一次看到的全文为界，只返回这一分钟
+   新说出来的部分；引擎回改前面的词导致前缀对不上时，从分叉点往后算。管理窗口（`MidKey.Records.v1`）
+   按北京时间显示（UTC+8，`FormatBeijingTime`），自绘列表保留换行、最多两行、超出以 `....` 结尾；
+   支持删除所选、清空全部、导出 TXT / JSON（勾选是否包含时间；未选中行时导出全部，按时间正序）。
+13. **托盘**：右键菜单「启用语音宏」切换 `voice.enabled`，并取消进行中的语音会话。
+14. **退出/停用**：`SetEnabled(false)`、`OnDestroy`、`~App` 都会先停录音、取消引擎、join 工作线程、
+    停止 H5 服务与翻译线程、关闭记录库、销毁转录窗口与 HUD。
 
 ## 6. 测试与实测
 
-- 单元测试（`MidKeyTests.exe`，347 项）：语音配置校验/序列化/加载/旧配置兼容/非法字段；
+- 单元测试（`MidKeyTests.exe`，386 项）：语音配置校验/序列化/加载/旧配置兼容/非法字段；
   `ParseInterimText`、`ParseResultText`、`BuildOnlineSnapshot`（stablePrefix/live 拆分）、
-  `MergeTranscript`（用户修改优先、追加尾部、重叠/重叠替换）、`ListMicDevices` / `ResolveMicDeviceIndex` 等。
-- 端到端（`MidKeyE2E.exe`，164 项）覆盖文本宏全部既有行为 + 本次新增：语音面板布局（开始监听/
-  实时转录在麦克风下拉右侧、不重叠）、H5 开关/端口/翻译控件联动、真实 HTTP 请求（`/`、`/api/state`、
-  `/healthz`、取消勾选后断开）、转录窗口开关与多行编辑、快捷键唯一性（触发键↔语音热键↔语音宏
-  互相冲突被拒、新增语音宏默认热键避开已占用组合）等。
+  `MergeTranscript`（用户修改优先、追加尾部、重叠/重叠替换）、`ListMicDevices` /
+  `ResolveMicDeviceIndex`、H5 页面规则、`SubtitleTail`（与页面 `tailSubtitles` 逐项一致）、
+  识别记录（北京时间整分钟起点、TXT/JSON 导出格式、同一分钟覆盖同一行、删除/清空）等。
+- 端到端（`MidKeyE2E.exe`）覆盖文本宏既有行为：鼠标中键/侧键/键盘触发、未激活目标窗口、暂停与
+  空宏放行、触发键录制与重启恢复、隐藏到托盘，以及语音面板布局、H5 开关/端口/翻译控件联动、
+  真实 HTTP 请求、转录窗口、快捷键唯一性等。它会创建置顶窗口并注入输入，需要在交互式桌面运行。
+
+> 以下是开发过程中的实测记录（2026-12-18/19），不是当前版本每次发布前的验证项；最近几轮改动
+> （自动重启会话、翻译节流、识别记录、窗口标题）只通过编译与单元测试，没有重跑端到端或真实引擎。
 - 流式探针 `MidKeyVoiceProbe --stream <ImeService.exe> <wav> [realtime|fast] [cancelAfterMs]`：
   - 真实引擎 + `test_voice_16k.wav`（3.91 s，realtime 40 ms/块）：@735 ms 首字「你好」，
     @1688 ms「你好，这」，@4813 ms 最终 `[finished: 1]`，12 条中间结果，收尾约 0.3 s；
@@ -214,3 +243,4 @@ H5 字幕页（只监听 `127.0.0.1:h5Port`）；`h5.translate` 开启 Ollama �
 - 语音热键必须是「修饰键 + 主键」组合（与文本触发键同一套位掩码，不支持 Win 键）。
 - 识别文本走与文本宏相同的 `SendInput` Unicode 注入；目标窗口需能接收 Unicode 注入且前台未切换。
 - 不建议使用真实的 `ImeService.exe` 进行自动化测试——它会拉起残留后台进程；自动化用 fake/回放引擎。
+- 识别记录只写在本机 `<数据目录>\records.db`，不上传；导出文件为 UTF-8（带 BOM）。

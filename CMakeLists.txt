@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 cmake_policy(SET CMP0091 NEW)
 
-project(MidKey VERSION 1.0.0 LANGUAGES CXX RC)
+project(MidKey VERSION 1.0.0 LANGUAGES C CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,21 +15,27 @@ endif()
 add_compile_options(/utf-8 /W4 /permissive- /Zc:__cplusplus)
 add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 _CRT_SECURE_NO_WARNINGS)
 
+# 识别记录用的 SQLite（sqlite.org 官方合并包 3.55.0，public domain）。
+add_library(sqlite3 STATIC third_party/sqlite3/sqlite3.c)
+target_include_directories(sqlite3 PUBLIC third_party/sqlite3)
+target_compile_definitions(sqlite3 PRIVATE SQLITE_USE_ALLOCA=1 SQLITE_OMIT_LOAD_EXTENSION=1)
+
 add_library(midkey_core STATIC
     src/core.cpp
     src/typing.cpp
     src/voice.cpp
     src/h5.cpp
+    src/records.cpp
 )
 target_include_directories(midkey_core PUBLIC src)
-target_link_libraries(midkey_core PUBLIC shell32 ole32 winmm ws2_32 winhttp)
+target_link_libraries(midkey_core PUBLIC shell32 ole32 winmm ws2_32 winhttp sqlite3)
 
 add_executable(MidKey WIN32
     src/app.cpp
     src/app.rc
 )
 target_include_directories(MidKey PRIVATE src)
-target_link_libraries(MidKey PRIVATE midkey_core gdiplus comctl32 dwmapi)
+target_link_libraries(MidKey PRIVATE midkey_core gdiplus comctl32 dwmapi comdlg32)
 target_link_options(MidKey PRIVATE /MANIFEST:NO)
 
 add_executable(MidKeyTests tests/test_core.cpp)

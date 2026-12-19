@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cwctype>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -387,16 +388,46 @@ std::string H5Server::PageHtml() {
     if (out.length > MAX_CHARS) out = out.slice(out.length - MAX_CHARS);
     return out;
   }
-  function setText(el, text) {
-    if (el.textContent !== text) el.textContent = text;
+  // 译文行：原文只有 ≤20 字，译文（尤其英文）天然更长，不再按 20 字截断，只做宽松上限。
+  var MAX_TRANS_CHARS = 160;
+  function tailTranslation(text) {
+    if (!text) return '';
+    var s = String(text).replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    return s.length > MAX_TRANS_CHARS ? s.slice(s.length - MAX_TRANS_CHARS) : s;
   }
+  // 显示去抖：引擎的中间结果会逐字跳动、还会回改前面的词，翻译结果也会跟着换。
+  // 新文本要连续稳定 SETTLE_MS 毫秒才写入页面（当前还没有内容时立即显示），
+  // 这样既不会逐帧闪烁，也不会一改再改；文本没变完全不碰 DOM。
+  var SETTLE_MS = 320;
+  function makeSlot(el) { return { el: el, shown: '', pending: '', timer: 0 }; }
+  function setText(slot, text) {
+    if (text === slot.pending) return;      // 候选没变，继续等它稳定
+    slot.pending = text;
+    if (slot.timer) { clearTimeout(slot.timer); slot.timer = 0; }
+    if (text === slot.shown) return;        // 与已显示的一致，取消这次更新
+    if (slot.shown === '') {                // 还没有任何内容：立即显示，不等
+      slot.el.textContent = text;
+      slot.shown = text;
+      return;
+    }
+    slot.timer = setTimeout(function () {
+      slot.timer = 0;
+      if (slot.pending !== slot.shown) {
+        slot.el.textContent = slot.pending;
+        slot.shown = slot.pending;
+      }
+    }, SETTLE_MS);
+  }
+  var zhSlot = makeSlot(zh);
+  var origSlot = makeSlot(orig);
   var lastSeq = -1;
   function render(s) {
     var hasTranslation = !!s.translation;
-    var mainText = tailSubtitles(hasTranslation ? s.translation : (s.original || ''));
+    var mainText = hasTranslation ? tailTranslation(s.translation) : tailSubtitles(s.original || '');
     var origText = hasTranslation ? tailSubtitles(s.original || '') : '';
-    setText(zh, mainText);
-    setText(orig, origText);
+    setText(zhSlot, mainText);
+    setText(origSlot, origText);
     if (lastSeq !== s.seq) lastSeq = s.seq;
   }
   function poll() {
@@ -412,6 +443,92 @@ std::string H5Server::PageHtml() {
 </body>
 </html>
 )HTML";
+}
+
+// ----------------------------------------------------------------------------- 字幕截取
+
+namespace {
+
+bool IsSubtitleSpace(wchar_t ch) {
+    return ch == L'\u3000' || std::iswspace(static_cast<wint_t>(ch)) != 0;
+}
+
+bool IsHardStop(wchar_t ch) {
+    return ch == L'。' || ch == L'！' || ch == L'？' || ch == L'；' || ch == L'…' || ch == L'!' ||
+           ch == L'?';
+}
+
+bool IsClosingMark(wchar_t ch) {
+    return ch == L'"' || ch == L'\'' || ch == L'”' || ch == L'’' || ch == L'）' || ch == L')' ||
+           ch == L'】' || ch == L'」' || ch == L'』';
+}
+
+std::wstring TrimSubtitle(std::wstring_view text) {
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end && IsSubtitleSpace(text[begin])) ++begin;
+    while (end > begin && IsSubtitleSpace(text[end - 1])) --end;
+    return std::wstring(text.substr(begin, end - begin));
+}
+
+}  // namespace
+
+std::wstring SubtitleTail(std::wstring_view text) {
+    constexpr size_t kMaxChars = 20;
+    constexpr size_t kShortSentence = 8;
+    // 与页面的 replace(/\s+/g, ' ').trim() 一致：空白折叠成单个空格并去掉首尾空白。
+    std::wstring s;
+    bool pendingSpace = false;
+    for (const wchar_t ch : text) {
+        if (IsSubtitleSpace(ch)) {
+            pendingSpace = true;
+            continue;
+        }
+        if (pendingSpace && !s.empty()) s.push_back(L' ');
+        pendingSpace = false;
+        s.push_back(ch);
+    }
+    if (s.empty()) return {};
+
+    std::vector<std::wstring> parts;
+    size_t segStart = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const wchar_t c = s[i];
+        if (IsHardStop(c)) {
+            // 连续标点（如“？！”“……”）视为同一个句末，紧跟的右引号/右括号归入本句。
+            size_t j = i + 1;
+            while (j < s.size() && IsHardStop(s[j])) ++j;
+            while (j < s.size() && IsClosingMark(s[j])) ++j;
+            parts.push_back(TrimSubtitle(std::wstring_view(s).substr(segStart, j - segStart)));
+            segStart = j;
+            i = j - 1;
+        } else if (c == L'.' || c == L';') {
+            // 英文句号/分号只有跟空白或引号时才算句末，避免切在 “3.14” 这类数字中间。
+            size_t k = i + 1;
+            if (k >= s.size() || IsSubtitleSpace(s[k]) || IsClosingMark(s[k])) {
+                while (k < s.size() && IsClosingMark(s[k])) ++k;
+                parts.push_back(TrimSubtitle(std::wstring_view(s).substr(segStart, k - segStart)));
+                segStart = k;
+                i = k - 1;
+            }
+        }
+    }
+    if (segStart < s.size()) {
+        // 最后一句之后还没标点的半句，也算一句。
+        std::wstring rest = TrimSubtitle(std::wstring_view(s).substr(segStart));
+        if (!rest.empty()) parts.push_back(std::move(rest));
+    }
+    if (parts.empty()) parts.push_back(s);
+
+    std::wstring out = parts.back();
+    if (out.size() <= kShortSentence && parts.size() >= 2) {
+        std::wstring prev = parts[parts.size() - 2];
+        const size_t room = kMaxChars - out.size();
+        if (prev.size() > room) prev = prev.substr(prev.size() - room);
+        out = prev + out;
+    }
+    if (out.size() > kMaxChars) out = out.substr(out.size() - kMaxChars);
+    return out;
 }
 
 // ----------------------------------------------------------------------------- Ollama 翻译
@@ -442,7 +559,7 @@ std::wstring DetectTranslationTarget(const std::wstring& text) {
 namespace {
 
 bool WinHttpPostJson(const std::wstring& url, const std::string& body, std::string& response,
-                     std::wstring* error) {
+                     std::wstring* error, const std::wstring& apiKey) {
     // 解析 URL：scheme://host[:port]/path
     URL_COMPONENTSW parts{};
     parts.dwStructSize = sizeof(parts);
@@ -473,7 +590,8 @@ bool WinHttpPostJson(const std::wstring& url, const std::string& body, std::stri
             WinHttpOpenRequest(connect, L"POST", path[0] ? path : L"/", nullptr,
                                WINHTTP_NO_REFERER, accept, 0);
         if (request) {
-            const std::wstring headers = L"Content-Type: application/json\r\n";
+            std::wstring headers = L"Content-Type: application/json\r\n";
+            if (!apiKey.empty()) headers += L"Authorization: Bearer " + apiKey + L"\r\n";
             const BOOL sent =
                 WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(headers.size()),
                                    const_cast<char*>(body.data()), static_cast<DWORD>(body.size()),
@@ -516,7 +634,8 @@ bool WinHttpPostJson(const std::wstring& url, const std::string& body, std::stri
 }  // namespace
 
 bool OllamaTranslate(const std::wstring& baseUrl, const std::wstring& model,
-                     const std::wstring& text, std::wstring* output, std::wstring* error) {
+                     const std::wstring& text, std::wstring* output, std::wstring* error,
+                     const std::wstring& apiKey) {
     if (output) output->clear();
     if (error) error->clear();
     const std::wstring trimmed = Trim(text);
@@ -552,7 +671,7 @@ bool OllamaTranslate(const std::wstring& baseUrl, const std::wstring& model,
     body += "\"}]}";
 
     std::string response;
-    if (!WinHttpPostJson(url, body, response, error)) return false;
+    if (!WinHttpPostJson(url, body, response, error, apiKey)) return false;
 
     std::string content;
     if (!ExtractJsonString(response, "content", content)) {

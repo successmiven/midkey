@@ -2,6 +2,7 @@
 #include "typing.h"
 #include "voice.h"
 #include "h5.h"
+#include "records.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -707,6 +708,82 @@ void TestH5AndTranslation() {
     CHECK(html.find("var MAX_CHARS = 20") != std::string::npos);
     CHECK(html.find("var SHORT_SENTENCE = 8") != std::string::npos);
     CHECK(html.find("function tailSubtitles") != std::string::npos);
+    CHECK(html.find("function tailTranslation") != std::string::npos);
+    CHECK(html.find("tailTranslation(s.translation)") != std::string::npos);
+
+    // SubtitleTail：与页面 tailSubtitles 同一套规则，翻译请求只送这一段。
+    CHECK(SubtitleTail(L"") == L"");
+    CHECK(SubtitleTail(L"今天天气很好。我们出去走走吧！") == L"今天天气很好。我们出去走走吧！");
+    CHECK(SubtitleTail(L"第二句话稍微长一点点。第三句！") == L"第二句话稍微长一点点。第三句！");
+    CHECK(SubtitleTail(L"他说：“你好吗？”然后走了。") == L"他说：“你好吗？”然后走了。");
+    CHECK(SubtitleTail(L"这是一句没有任何标点而且非常非常长的话要超过二十个字了") ==
+          L"何标点而且非常非常长的话要超过二十个字了");
+    // 空白折叠、数字里的句号不切句。
+    CHECK(SubtitleTail(L"圆周率约等于 3.14 很好记。") == L"圆周率约等于 3.14 很好记。");
+    CHECK(SubtitleTail(L"Hello world.   How are you?") == L"How are you?");
+    // 整段累计全文只取最后一段（翻译只送这一段，不送全文）。
+    CHECK(SubtitleTail(L"第一段内容比较长一些。第二段也写了很多很多字。第三段") ==
+          L"第二段也写了很多很多字。第三段");
+
+    // 识别记录：北京时间整分钟起点、导出格式、SQLite 读写（同一分钟覆盖同一行）。
+    CHECK(RecordStore::MinuteStart(1700000000) == 1699999980);  // 06:13:20 -> 06:13:00
+    CHECK(RecordStore::MinuteStart(1700000060) == 1700000040);  // 06:14:20 -> 06:14:00
+    CHECK(RecordStore::FormatBeijingTime(0) == L"1970-01-01 08:00");
+    CHECK(RecordStore::FormatBeijingTime(1699999980) == L"2023-11-15 06:13");
+    {
+        std::vector<RecordRow> rows;
+        RecordRow a;
+        a.unixSeconds = 1699999980;
+        a.text = L"第一分钟";
+        RecordRow b;
+        b.unixSeconds = 1700000060;
+        b.text = L"第二分钟\n带引号\"";
+        rows.push_back(a);
+        rows.push_back(b);
+        CHECK(RecordStore::ExportTxt(rows, true) ==
+              L"2023-11-15 06:13\t第一分钟\r\n2023-11-15 06:14\t第二分钟\n带引号\"\r\n");
+        CHECK(RecordStore::ExportTxt(rows, false) == L"第一分钟\r\n第二分钟\n带引号\"\r\n");
+        const std::string recJson = RecordStore::ExportJson(rows, true);
+        CHECK(recJson.find("\"time\": \"2023-11-15 06:13\"") != std::string::npos);
+        CHECK(recJson.find("\"text\": \"第二分钟\\n带引号\\\"\"") != std::string::npos);
+        CHECK(RecordStore::ExportJson(rows, false).find("\"time\"") == std::string::npos);
+        CHECK(RecordStore::ExportJson(rows, false).find("\"text\": \"第一分钟\"") != std::string::npos);
+    }
+    {
+        std::error_code recEc;
+        const std::filesystem::path recRoot =
+            std::filesystem::temp_directory_path(recEc) / L"midkey_tests_records";
+        std::filesystem::remove_all(recRoot, recEc);
+        std::filesystem::create_directories(recRoot, recEc);
+        RecordStore store;
+        std::wstring rerr;
+        CHECK(store.Open((recRoot / L"records.db").wstring(), &rerr));
+        CHECK(store.IsOpen());
+        CHECK(store.SaveMinute(1700000000, L"第一分钟", &rerr));       // 06:13:20
+        CHECK(store.SaveMinute(1700000010, L"同一分钟更新", &rerr));   // 06:13:30：同一分钟，覆盖同一行
+        CHECK(store.SaveMinute(1700000040, L"第二分钟", &rerr));       // 06:14:00：下一分钟，新行
+        std::vector<RecordRow> rows;
+        CHECK(store.List(&rows, &rerr));
+        CHECK(rows.size() == 2);
+        if (rows.size() == 2) {
+            CHECK(rows[0].text == L"第二分钟");  // 新的在前
+            CHECK(rows[0].unixSeconds == 1700000040);
+            CHECK(rows[1].text == L"同一分钟更新");
+            CHECK(rows[1].unixSeconds == 1699999980);
+            CHECK(store.Delete({rows[0].id}, &rerr));
+            rows.clear();
+            CHECK(store.List(&rows, &rerr));
+            CHECK(rows.size() == 1);
+            if (rows.size() == 1) CHECK(rows[0].text == L"同一分钟更新");
+        }
+        CHECK(store.Clear(&rerr));
+        rows.clear();
+        CHECK(store.List(&rows, &rerr));
+        CHECK(rows.empty());
+        store.Close();
+        CHECK(!store.IsOpen());
+        std::filesystem::remove_all(recRoot, recEc);
+    }
 
     // 真实本地端口测试：启动 -> /api/state 返回刚更新的状态 -> 停止。
     H5Server server;

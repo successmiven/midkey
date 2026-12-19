@@ -68,8 +68,15 @@ private:
 // 原文含中文时译为英文，否则译为简体中文；只输出译文。
 // ---------------------------------------------------------------------------
 std::wstring DetectTranslationTarget(const std::wstring& text);  // L"English" / L"Simplified Chinese"
+
+// 字幕页显示的那一段：与页面里的 tailSubtitles() 规则完全一致（按 UTF-16 单元计数）。
+// 最多 20 个字：按句末标点切句取最后一句，最后一句 ≤8 字且前面还有句子时带上前一句成两句，
+// 总长截到 20 字。翻译请求只送这一段，而不是整段累计全文。
+std::wstring SubtitleTail(std::wstring_view text);
+// apiKey 非空时附加 Authorization: Bearer <apiKey>（本机 Ollama 不需要，留空即可）。
 bool OllamaTranslate(const std::wstring& baseUrl, const std::wstring& model,
                      const std::wstring& text, std::wstring* output,
-                     std::wstring* error = nullptr);
+                     std::wstring* error = nullptr,
+                     const std::wstring& apiKey = std::wstring());
 
 }  // namespace midkey

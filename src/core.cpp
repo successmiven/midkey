@@ -498,6 +498,16 @@ bool ValidateVoiceSettings(const VoiceSettings& voice, std::wstring& error) {
         error = L"Ollama 模型名过长。";
         return false;
     }
+    if (voice.ollamaApiKey.size() > kMaxOllamaKeyChars) {
+        error = L"Ollama Key 过长。";
+        return false;
+    }
+    for (const wchar_t ch : voice.ollamaApiKey) {
+        if (ch < 0x20 || ch == L'\u007F') {
+            error = L"Ollama Key 包含不允许的字符。";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -849,6 +859,8 @@ bool SaveSettings(const std::wstring& path, const Settings& settings, std::wstri
         if (error) *error = L"语音引擎路径包含无法编码的字符。";
         return false;
     }
+    json += ", \"showHud\": ";
+    json += normalized.voice.showHud ? "true" : "false";
     json += "},\n";
     {
         VoiceSettings v = normalized.voice;
@@ -865,6 +877,11 @@ bool SaveSettings(const std::wstring& path, const Settings& settings, std::wstri
         json += ", \"ollamaModel\": ";
         if (!EncodeJsonString(json, v.ollamaModel)) {
             if (error) *error = L"Ollama 模型名包含无法编码的字符。";
+            return false;
+        }
+        json += ", \"ollamaKey\": ";
+        if (!EncodeJsonString(json, v.ollamaApiKey)) {
+            if (error) *error = L"Ollama Key 包含无法编码的字符。";
             return false;
         }
         json += "},\n";
@@ -1041,7 +1058,8 @@ LoadOutcome LoadSettings(const std::wstring& path) {
             outcome.error = L"配置字段“voice”必须是对象。";
             return outcome;
         }
-        if (!GetOptionalBool(*voiceValue, L"enabled", loaded.voice.enabled, outcome.error)) {
+        if (!GetOptionalBool(*voiceValue, L"enabled", loaded.voice.enabled, outcome.error) ||
+            !GetOptionalBool(*voiceValue, L"showHud", loaded.voice.showHud, outcome.error)) {
             return outcome;
         }
         if (const JsonValue* engine = voiceValue->Find(L"engineExe")) {
@@ -1090,6 +1108,17 @@ LoadOutcome LoadSettings(const std::wstring& path) {
                 return outcome;
             }
             loaded.voice.ollamaModel = model->string;
+        }
+        if (const JsonValue* key = h5Value->Find(L"ollamaKey")) {
+            if (key->type != JsonValue::Type::String) {
+                outcome.error = L"字段“ollamaKey”必须是字符串。";
+                return outcome;
+            }
+            if (key->string.find(L'\0') != std::wstring::npos) {
+                outcome.error = L"字段“ollamaKey”不能包含空字符。";
+                return outcome;
+            }
+            loaded.voice.ollamaApiKey = key->string;
         }
     }
     loaded.macros.reserve(macrosValue->array.size());

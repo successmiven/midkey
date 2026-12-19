@@ -1,11 +1,14 @@
 # 构建产物
 /build/
+/build2/
 /dist/MidKey.exe
 /dist/MidKey.exe.old
 /dist/doubao-asr/
+/dist/*.zip
 
-# 端到端测试生成的原始截图
+# 过时的界面截图（仍是旧版界面）与端到端测试生成的原始截图
 docs/*.bmp
+docs/screenshot-*.png
 
 # 本机/临时文件
 *.user

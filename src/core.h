@@ -71,6 +71,7 @@ inline constexpr unsigned kMaxH5Port = 65535;
 inline constexpr unsigned kDefaultH5Port = 8765;
 inline constexpr size_t kMaxOllamaUrlChars = 512;
 inline constexpr size_t kMaxOllamaModelChars = 128;
+inline constexpr size_t kMaxOllamaKeyChars = 512;
 
 enum class MacroKind : uint8_t {
     Text = 0,   // 普通文本宏：按触发键把 text 键入
@@ -112,9 +113,13 @@ struct VoiceSettings {
     bool h5Enabled = false;
     unsigned h5Port = kDefaultH5Port;
     bool h5Translate = false;
-    // 本地 Ollama（默认 http://127.0.0.1:11434，模型 hy-mt3:1.8b-q8_0）。
+    // 录音/监听期间是否显示屏幕右上角的实时字幕小窗。
+    bool showHud = true;
+    // Ollama 翻译服务（默认 http://127.0.0.1:11434，模型 hy-mt3:1.8b-q8_0）。
     std::wstring ollamaBaseUrl = L"http://127.0.0.1:11434";
     std::wstring ollamaModel = L"hy-mt3:1.8b-q8_0";
+    // 可选的 API Key（留空 = 不发送 Authorization 头；本机 Ollama 不需要）。
+    std::wstring ollamaApiKey;
 };
 
 struct Settings {
